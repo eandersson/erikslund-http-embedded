@@ -75,7 +75,7 @@ constexpr std::string_view kGetHeadAllow = "GET, HEAD";
 
 constexpr std::string_view kLiveContentSecurityPolicy =
     "default-src 'self'; style-src 'unsafe-inline'; "
-    "script-src 'sha256-QqFlhp2qcNvjz3NKBAPEc2Z6SzpfHaQzpX7XA1i95oo='; "
+    "script-src 'sha256-5gjTgoFXaox0lO51rC6Z2VGQvHmdQq6AqsdQbtIJN5Q='; "
     "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; "
     "object-src 'none'";
 

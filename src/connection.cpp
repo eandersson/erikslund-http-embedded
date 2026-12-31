@@ -36,8 +36,15 @@ constexpr size_t kReadChunkBytes = 4'096;
 
 constexpr size_t kAnyReadRoom = 1;
 
+constexpr std::string_view kContinueResponse = "HTTP/1.1 100 Continue\r\n\r\n";
+
 constexpr unsigned kCloseDrainPasses = 4;
-constexpr size_t kCloseDrainChunkBytes = 1'024;
+constexpr size_t kCloseDrainChunkBytes = 16'384;
+// Enough for a client to finish a refused upload before it reads why; write_timeout also ends it.
+constexpr size_t kMaxCloseDrainBytes = 16'777'216;
+
+// A client that sent nothing for this long is no longer uploading the request that was refused.
+constexpr std::chrono::milliseconds kRefusedUploadQuietPeriod{2'000};
 
 // An acknowledgement wakes nothing, so a lingering close polls its send queue this often.
 constexpr std::chrono::milliseconds kLingerCheckInterval{100};
@@ -271,6 +278,12 @@ EpollInterest Connection::drive_read_body() {
         if (!make_read_room(missing, saturating_add(buffered.size(), missing)))
             return refuse_for_lack_of_memory();
 
+        // Only now is the body certain to be read, so only now may the client be told to send it.
+        if (request_parser_.take_expected_continue(buffered.size()))
+            interim_response_ = kContinueResponse;
+        if (const std::optional<EpollInterest> unfinished = drive_interim_response())
+            return *unfinished;
+
         const std::span<char> tail = read_buffer_.writable_tail(missing);
         const TransportResult result = transport_read(transport_, tail);
         if (result.status == TransportStatus::WantRead)
@@ -304,7 +317,29 @@ bool Connection::adopt_parsed_request(ParsedRequest parsed) {
     return true;
 }
 
+std::optional<EpollInterest> Connection::drive_interim_response() {
+    while (!interim_response_.empty()) {
+        const TransportResult result =
+            transport_write(transport_, std::span<const char>(interim_response_));
+        if (result.is_terminal())
+            return EpollInterest::Done;
+        if (result.is_blocked() || result.bytes == 0)
+            return result.status == TransportStatus::WantRead ? EpollInterest::Read
+                                                              : EpollInterest::Write;
+        interim_response_.remove_prefix(result.bytes);
+        if (metrics_ != nullptr)
+            metrics_->bytes_written(result.bytes);
+    }
+    return std::nullopt;
+}
+
 EpollInterest Connection::drive_write() {
+    // Finish a part-sent interim response first, or the peer would read two responses as one.
+    if (const std::optional<EpollInterest> unfinished = drive_interim_response()) {
+        note_blocked_write();
+        return *unfinished;
+    }
+
     size_t pending_bytes = 0;
     for (const iovec& entry : write_vectors_)
         pending_bytes += entry.iov_len;
@@ -359,6 +394,8 @@ EpollInterest Connection::drive_write() {
             begin_close();
             return drive_close();
         }
+        // A head that once blocked must not leave a healthy stream displaceable.
+        admission_.mark_serving();
         enter_state(ConnectionState::Streaming);
         return drive_stream();
     }
@@ -519,7 +556,8 @@ EpollInterest Connection::drive_stream() {
 EpollInterest Connection::drive_close() {
     ERIKSLUND_HTTP_ASSERT(state_ == ConnectionState::Closing);
 
-    // Drain what the peer still sends, so the final close() is not turned into a reset.
+    // Drain what the peer still sends, so the final close() is not turned into a reset that could
+    // cost it the response.
     std::array<char, kCloseDrainChunkBytes> scratch{};
     // Skip the drain after the peer's end: OpenSSL 4 fails any read that follows an unexpected end.
     bool input_drained = peer_finished_sending_;
@@ -530,18 +568,28 @@ EpollInterest Connection::drive_close() {
             return EpollInterest::Done;
         if (result.status == TransportStatus::Closed)
             peer_finished_sending_ = true;
+        if (result.bytes > 0)
+            close_input_at_ = now();
+        close_drained_bytes_ += result.bytes;
         input_drained = result.is_terminal() || result.is_blocked() || result.bytes == 0;
     }
-    // More input than the drain takes: close() resets the socket whatever happens here.
-    if (!input_drained)
+    // More input than the drain takes: close() resets the socket whatever happens here. An evicted
+    // connection's slot is gone.
+    if (close_drained_bytes_ >= kMaxCloseDrainBytes || admission_.evicted())
         return EpollInterest::Done;
 
-    // Unix sockets hand bytes straight to the peer, and an evicted connection's slot is gone.
-    if (peer_.is_unix || admission_.evicted())
-        return EpollInterest::Done;
-    if (send_queue_empty(fd_.get())) {
-        closed_with_empty_queue_ = true;
-        return EpollInterest::Done;
+    // A client that is still sending a refused request may only read once it has sent it all.
+    const bool still_uploading = refused_request_ && !peer_finished_sending_ &&
+                                 now() - close_input_at_ < kRefusedUploadQuietPeriod;
+    const bool awaits_more_input = !input_drained || still_uploading;
+    if (!awaits_more_input) {
+        // Unix sockets hand bytes straight to the peer.
+        if (peer_.is_unix)
+            return EpollInterest::Done;
+        if (send_queue_empty(fd_.get())) {
+            closed_with_empty_queue_ = true;
+            return EpollInterest::Done;
+        }
     }
     // Linger until the peer has acknowledged the whole queue, so a reader gets all of it.
     judge_peer_progress();
@@ -555,7 +603,7 @@ void Connection::dispatch_and_serialize() {
         try {
             pending_response_ =
                 router_->dispatch(request_, [this](std::string_view failure) noexcept {
-                    reactor_->logger().write_peer(LogLevel::Error, failure);
+                    reactor_->logger().write_handler_failure(failure);
                 });
         } catch (const std::exception&) {
             // Application exceptions become generic 500 responses.
@@ -566,13 +614,16 @@ void Connection::dispatch_and_serialize() {
                 Response::text("Internal Server Error\n", Status::InternalServerError);
         }
 
+        // Held before a 304 can replace the stream, because the source is still owed its detach.
+        if (pending_response_->is_stream())
+            stream_ = pending_response_->stream_source();
         apply_conditional_request(request_, *pending_response_);
     }
 
-    if (pending_response_->is_stream())
-        stream_ = pending_response_->stream_source();
-
     const Response& response = *pending_response_;
+    if (!response.is_stream())
+        release_stream_source();
+
     const bool keep_alive = !close_after_response_ && !response.is_stream() &&
                             request_.keep_alive() &&
                             requests_served_ + 1 < options_->max_requests_per_connection;
@@ -601,8 +652,14 @@ void Connection::dispatch_and_serialize() {
 
 void Connection::serialize_error(Status status) {
     admission_.mark_serving();
+    // A client that ran out of time gets no more of it.
+    refused_request_ = status != Status::RequestTimeout;
+    // Refusals come before the request is parsed or just after, when the buffer has moved past it.
+    const Method method = request_.method() == Method::None
+                              ? RequestParser::leading_method(read_buffer_.readable())
+                              : request_.method();
     request_parser_.reset();
-    request_.reset();
+    request_ = RequestParser::refused_request(method);
     request_.set_peer(peer_);
     request_.set_secure(transport_is_secure(transport_));
     request_.set_received_at(now());
@@ -611,6 +668,9 @@ void Connection::serialize_error(Status status) {
     body.push_back('\n');
     pending_response_ = Response::text(std::move(body), status);
     dispatch_and_serialize();
+    // Nothing more is parsed here, so the buffer's share of the budget goes back to other requests.
+    read_buffer_.clear();
+    reclaim_read_buffer();
 }
 
 bool Connection::make_read_room(size_t writable_bytes, size_t target_capacity) {
@@ -645,9 +705,6 @@ EpollInterest Connection::answer_reclaimed_reservation() {
         metrics_->connection_rejected(ConnectionRejection::Memory);
     close_after_response();
     serialize_error(Status::RequestTimeout);
-    // Free the buffer now: its budget already counts for the request that took it.
-    read_buffer_.clear();
-    reclaim_read_buffer();
     enter_state(ConnectionState::Writing);
     return drive_write();
 }
@@ -673,7 +730,8 @@ EpollInterest Connection::close_without_linger() noexcept {
     // A Unix socket leaves no orphan behind, so it keeps the orderly close and its input drain.
     if (peer_.is_unix) {
         begin_close();
-        return drive_close();
+        static_cast<void>(drive_close());
+        return EpollInterest::Done;
     }
     release_stream_source();
     closed_with_empty_queue_ = send_queue_empty(fd_.get());
@@ -802,6 +860,7 @@ void Connection::enter_state(ConnectionState next) noexcept {
         arm_deadline(options_->write_timeout);
         phase_deadline_ = deadline_;
         admission_.mark_closing();
+        close_input_at_ = now();
         // Judge the peer afresh: the first linger check sets the queue level later ones must beat.
         write_progress_at_ = now();
         send_queue_at_last_block_ = std::numeric_limits<size_t>::max();
@@ -849,7 +908,8 @@ void Connection::note_write_progress() noexcept {
     if (!write_stalled_)
         return;
     write_stalled_ = false;
-    // A recovered close goes back behind the waiters; a recovered response is protected again.
+    // A recovered close goes back behind the waiters; a recovered response yields only to a
+    // quieter source.
     if (state_ == ConnectionState::Closing)
         admission_.mark_closing();
     else
@@ -861,6 +921,7 @@ void Connection::note_blocked_write() noexcept {
     const auto next_judgement =
         (write_stalled_ ? now() : write_progress_at_) + options_->first_byte_timeout;
     deadline_ = std::min(phase_deadline_, next_judgement);
+    admission_.mark_blocked();
 }
 
 void Connection::judge_peer_progress() noexcept {

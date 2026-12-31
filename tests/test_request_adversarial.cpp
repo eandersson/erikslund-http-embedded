@@ -871,7 +871,8 @@ TEST_CASE("refuses_a_request_line_missing_a_field_or_carrying_one_too_many") {
          ParseError::UnknownMethod},
         {"a tunnelling method", "CONNECT pool.example:443 HTTP/1.1\r\n\r\n",
          ParseError::UnknownMethod},
-        {"a method of pure punctuation", "@@@ /status HTTP/1.1\r\n\r\n", ParseError::UnknownMethod},
+        {"a method of pure punctuation", "@@@ /status HTTP/1.1\r\n\r\n",
+         ParseError::MalformedRequestLine},
     };
     check_each_rejection(cases);
 }
@@ -905,6 +906,7 @@ TEST_CASE("refuses_a_version_that_is_not_exactly_one_digit_a_dot_and_one_digit")
         "GET /status HTTP/1.1x\r\n\r\n",  "GET /status http/1.1\r\n\r\n",
         "GET /status Http/1.1\r\n\r\n",   "GET /status HTTPS/1.1\r\n\r\n",
         "GET /status FOO\r\n\r\n",        "GET /status 1.1\r\n\r\n",
+        "FOO /status HTTP/1.1x\r\n\r\n",  "NOT A REQUEST\r\n\r\n",
     };
     check_all_rejected_with(cases, ParseError::MalformedRequestLine);
 }
@@ -914,6 +916,7 @@ TEST_CASE("answers_unsupported_version_only_for_a_version_whose_shape_it_underst
         "GET /status HTTP/0.9\r\n\r\n", "GET /status HTTP/1.2\r\n\r\n",
         "GET /status HTTP/2.0\r\n\r\n", "GET /status HTTP/3.0\r\n\r\n",
         "GET /status HTTP/9.9\r\n\r\n", "GET /status HTTP/0.0\r\n\r\n",
+        "FOO /status HTTP/3.0\r\n\r\n", "PRI * HTTP/2.0\r\n\r\n",
     };
     check_all_rejected_with(cases, ParseError::UnsupportedVersion);
 }
@@ -1174,7 +1177,7 @@ TEST_CASE("refuses_a_nul_byte_at_every_structural_position_of_a_request") {
 
     const RejectionCase positions[] = {
         {"a NUL inside the method", with_nul_between("GET", " /status HTTP/1.1\r\n\r\n"),
-         ParseError::UnknownMethod},
+         ParseError::MalformedRequestLine},
         {"a NUL inside the target", with_nul_between("GET /sta", "tus HTTP/1.1\r\n\r\n"),
          ParseError::MalformedRequestLine},
         {"a NUL inside the version", with_nul_between("GET /status HTTP/1", ".1\r\n\r\n"),

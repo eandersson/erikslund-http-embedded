@@ -1,5 +1,6 @@
 #include "internal/response_encoder.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -25,8 +26,8 @@ constexpr unsigned char kFirstPrintableAscii = 0x20;
 constexpr unsigned char kAsciiDelete = 0x7F;
 
 constexpr std::string_view kHtmlContentSecurityPolicy =
-    "default-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; "
-    "form-action 'none'; object-src 'none'";
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'none'; object-src 'none'";
 constexpr std::string_view kHtmlContentTypePrefix = "text/html";
 
 constexpr std::string_view kContentTypeField = "Content-Type";
@@ -34,11 +35,13 @@ constexpr std::string_view kContentEncodingField = "Content-Encoding";
 constexpr std::string_view kVaryField = "Vary";
 constexpr std::string_view kAcceptEncodingField = "Accept-Encoding";
 constexpr std::string_view kCacheControlField = "Cache-Control";
+constexpr std::string_view kContentFieldPrefix = "Content-";
 constexpr std::string_view kContentLocationField = "Content-Location";
 constexpr std::string_view kDateField = "Date";
 constexpr std::string_view kEtagField = "ETag";
-constexpr std::string_view kExpiresField = "Expires";
+constexpr std::string_view kWeakEtagMarker = "W/";
 constexpr std::string_view kIfNoneMatchField = "If-None-Match";
+constexpr std::string_view kLastModifiedField = "Last-Modified";
 constexpr std::string_view kGzipCoding = "gzip";
 constexpr std::string_view kFieldListSeparator = ", ";
 
@@ -114,31 +117,60 @@ void append_accept_encoding_vary(std::string_view declared, Append append) {
     }
 }
 
-[[nodiscard]] Response not_modified_from(const Response& source) {
+// A strong ETag promises identical bytes, which the gzip form of a body is not. A client that
+// accepts gzip always gets the weak form, so a 304 can name it without compressing the body.
+[[nodiscard]] std::string etag_for_gzip_client(std::string_view etag) {
+    etag = trim_optional_whitespace(etag);
+    std::string weakened;
+    if (etag.starts_with('"'))
+        weakened = kWeakEtagMarker;
+    weakened += etag;
+    return weakened;
+}
+
+// Repeated lines of a list field count as one list.
+[[nodiscard]] bool names_current_entity(const Request& request, std::string_view etag) {
+    return std::ranges::any_of(request.headers(), [etag](const HeaderView& field) {
+        return equals_ignore_case(field.name, kIfNoneMatchField) &&
+               if_none_match_matches(field.value, etag);
+    });
+}
+
+// RFC 9110: a 304 leaves out what describes the body the client already holds. The prefix also
+// covers Content-Security-Policy, where a new nonce would not match that body.
+[[nodiscard]] bool describes_the_body(std::string_view name) noexcept {
+    if (equals_ignore_case(name, kContentLocationField))
+        return false;
+    return equals_ignore_case(name.substr(0, kContentFieldPrefix.size()), kContentFieldPrefix) ||
+           equals_ignore_case(name, kLastModifiedField);
+}
+
+[[nodiscard]] Response not_modified_from(const Response& source, bool wants_gzip) {
     Response not_modified = Response::empty(Status::NotModified);
+    // A cache overwrites what it stored with these. A field missing here would let the encoder's
+    // default replace the handler's own value.
+    for (const auto& [name, value] : source.headers())
+        if (!describes_the_body(name))
+            not_modified.header(name, value);
 
-    constexpr std::array<std::string_view, 5> kPreservedFields{
-        kCacheControlField, kContentLocationField, kDateField, kEtagField, kExpiresField};
-    for (const std::string_view field : kPreservedFields)
-        if (const std::optional<std::string_view> value = source.find_header(field))
-            not_modified.header(std::string(field), std::string(*value));
-
-    const std::optional<std::string_view> declared_vary = source.find_header(kVaryField);
     const bool varies_on_accept_encoding = response_varies_on_accept_encoding(
         source.find_header(kContentTypeField).value_or(std::string_view{}),
         source.find_header(kContentEncodingField).value_or(std::string_view{}),
         source.body().size());
     if (varies_on_accept_encoding) {
         std::string merged_vary;
-        const std::string_view existing = declared_vary.value_or(std::string_view{});
+        const std::string_view existing =
+            source.find_header(kVaryField).value_or(std::string_view{});
         merged_vary.reserve(existing.size() + kFieldListSeparator.size() +
                             kAcceptEncodingField.size());
         append_accept_encoding_vary(existing, [&merged_vary](std::string_view part) {
             merged_vary.append(part);
         });
         not_modified.header(std::string(kVaryField), std::move(merged_vary));
-    } else if (declared_vary.has_value()) {
-        not_modified.header(std::string(kVaryField), std::string(*declared_vary));
+        // Carry the ETag that the full response would have.
+        const std::optional<std::string_view> etag = source.find_header(kEtagField);
+        if (wants_gzip && etag.has_value())
+            not_modified.header(std::string(kEtagField), etag_for_gzip_client(*etag));
     }
     return not_modified;
 }
@@ -147,14 +179,15 @@ void append_accept_encoding_vary(std::string_view declared, Append append) {
 
 void apply_conditional_request(const Request& request, Response& response) {
     const bool is_retrieval = request.method() == Method::Get || request.method() == Method::Head;
-    if (!is_retrieval || response.status() != Status::Ok || response.is_stream())
+    if (!is_retrieval || response.status() != Status::Ok)
         return;
 
-    const std::optional<std::string_view> etag = response.find_header(kEtagField);
-    const std::optional<std::string_view> condition = request.header(kIfNoneMatchField);
-    if (etag.has_value() && !etag->empty() && condition.has_value() &&
-        if_none_match_matches(*condition, *etag))
-        response = not_modified_from(response);
+    const std::string_view etag = response.find_header(kEtagField).value_or(std::string_view{});
+    // Without an ETag a stream is live, such as an event stream, so no client holds a copy of it.
+    if (response.is_stream() && etag.empty())
+        return;
+    if (names_current_entity(request, etag))
+        response = not_modified_from(response, request.wants_gzip());
 }
 
 EncodedResponse encode_response(const Request& request, const Response& response,
@@ -172,8 +205,13 @@ EncodedResponse encode_response(const Request& request, const Response& response
     const bool varies_on_accept_encoding =
         !is_bodiless(status) &&
         response_varies_on_accept_encoding(content_type, content_encoding, handler_body.size());
-    const bool compressed = varies_on_accept_encoding && request.wants_gzip() &&
-                            gzip_compress(handler_body, compressed_body);
+    const bool gzip_eligible = varies_on_accept_encoding && request.wants_gzip();
+    // Gzip that saves nothing is still the only form for a client that refuses the plain body.
+    const GzipExpansion expansion = gzip_eligible && !request.accepts_encoding({})
+                                        ? GzipExpansion::Keep
+                                        : GzipExpansion::Refuse;
+    const bool compressed =
+        gzip_eligible && gzip_compress(handler_body, compressed_body, expansion);
     const std::string_view body = compressed ? std::string_view(compressed_body) : handler_body;
     const bool suppress_body =
         streaming || request.method() == Method::Head || is_bodiless(status);
@@ -190,6 +228,10 @@ EncodedResponse encode_response(const Request& request, const Response& response
             continue;
         if (varies_on_accept_encoding && equals_ignore_case(name, kVaryField))
             continue;
+        if (gzip_eligible && equals_ignore_case(name, kEtagField)) {
+            append_field(head, name, etag_for_gzip_client(value));
+            continue;
+        }
         append_field(head, name, value);
     }
 

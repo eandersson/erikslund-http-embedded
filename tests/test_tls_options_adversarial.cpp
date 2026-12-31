@@ -384,6 +384,62 @@ TEST_CASE("refuses_an_inline_intermediate_below_the_security_level_instead_of_se
                               failure));
 }
 
+TEST_CASE("refuses_a_leaf_signed_by_a_weak_issuer_key_that_the_chain_leaves_out") {
+    for (const CertificateKey issuer_key : {CertificateKey::ShortRsa, CertificateKey::P256}) {
+        const PemCredentials issuer =
+            issue_certificate(CertificateProfile{.common_name = kIntermediateCommonName,
+                                                 .role = CertificateRole::Authority,
+                                                 .key = issuer_key});
+        const PemCredentials leaf = issue_certificate(
+            CertificateProfile{.common_name = kLeafCommonName, .issuer = &issuer});
+        REQUIRE(issuer.valid());
+        REQUIRE(leaf.valid());
+
+        const std::string failure =
+            start_failure_of(inline_tls(leaf.certificate_pem, leaf.private_key_pem));
+        CHECK_MESSAGE(failure.contains("issuer key that is too weak"), failure);
+    }
+}
+
+TEST_CASE("accepts_a_leaf_signed_by_a_strong_issuer_key_that_the_chain_leaves_out") {
+    for (const CertificateKey issuer_key :
+         {CertificateKey::P384, CertificateKey::P521, CertificateKey::Rsa3072,
+          CertificateKey::RsaPss3072, CertificateKey::MlDsa87}) {
+        const PemCredentials issuer =
+            issue_certificate(CertificateProfile{.common_name = kIntermediateCommonName,
+                                                 .role = CertificateRole::Authority,
+                                                 .key = issuer_key});
+        const PemCredentials leaf = issue_certificate(
+            CertificateProfile{.common_name = kLeafCommonName, .issuer = &issuer});
+        REQUIRE(issuer.valid());
+        REQUIRE(leaf.valid());
+
+        const std::string failure =
+            start_failure_of(inline_tls(leaf.certificate_pem, leaf.private_key_pem));
+        CHECK_MESSAGE(failure.empty(), failure);
+    }
+}
+
+TEST_CASE("refuses_a_weakly_signed_certificate_that_only_names_itself_as_its_issuer") {
+    // What a CA key rollover leaves behind: one name, and a new key that the old key signed for.
+    const PemCredentials old_authority = issue_certificate(
+        CertificateProfile{.common_name = kRootCommonName, .role = CertificateRole::Authority});
+    const PemCredentials rolled_over =
+        issue_certificate(CertificateProfile{.common_name = kRootCommonName,
+                                             .role = CertificateRole::Authority,
+                                             .issuer = &old_authority,
+                                             .digest = SignatureDigest::Sha256});
+    REQUIRE(old_authority.valid());
+    REQUIRE(rolled_over.valid());
+
+    const PemFile bundle("rolled-over-root", rolled_over.certificate_pem);
+    REQUIRE(bundle.valid());
+    TlsOptions tls = tls_loopback_listener().tls;
+    tls.client_ca_file = bundle.path();
+    const std::string failure = start_failure_of(std::move(tls));
+    CHECK_MESSAGE(failure.contains("SHA256"), failure);
+}
+
 TEST_CASE("refuses_inline_key_text_that_cannot_be_parsed") {
     const PemCredentials leaf = issue_leaf();
     REQUIRE(leaf.valid());

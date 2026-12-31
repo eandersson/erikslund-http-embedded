@@ -28,9 +28,10 @@ enum class Status : uint16_t {
     InternalServerError = 500,
     NotImplemented = 501,
     ServiceUnavailable = 503,
+    HttpVersionNotSupported = 505,
 };
 
-inline constexpr std::array<Status, 21> kAllStatuses{
+inline constexpr std::array<Status, 22> kAllStatuses{
     Status::Ok,
     Status::NoContent,
     Status::MovedPermanently,
@@ -51,7 +52,8 @@ inline constexpr std::array<Status, 21> kAllStatuses{
     Status::RequestHeaderFieldsTooLarge,
     Status::InternalServerError,
     Status::NotImplemented,
-    Status::ServiceUnavailable};
+    Status::ServiceUnavailable,
+    Status::HttpVersionNotSupported};
 
 [[nodiscard]] constexpr int status_code(Status status) noexcept {
     return static_cast<int>(static_cast<uint16_t>(status));
@@ -101,6 +103,8 @@ inline constexpr std::array<Status, 21> kAllStatuses{
         return "Not Implemented";
     case Status::ServiceUnavailable:
         return "Service Unavailable";
+    case Status::HttpVersionNotSupported:
+        return "HTTP Version Not Supported";
     }
     return {};
 }

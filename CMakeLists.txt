@@ -337,6 +337,34 @@ if(ERIKSLUND_HTTP_BUILD_BENCH AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/CMake
     add_subdirectory(bench)
 endif()
 
+if(ERIKSLUND_HTTP_INSTALL AND NOT ERIKSLUND_HTTP_GLAZE_FIND_DEPENDENCY)
+    # An installed consumer must find every promised public header.
+    include(CheckCXXSourceCompiles)
+    # Check again on every run: the headers may have been installed since the last one.
+    unset(ERIKSLUND_HTTP_GLAZE_ON_DEFAULT_INCLUDE_PATH CACHE)
+    block()
+        set(CMAKE_REQUIRED_INCLUDES "")
+        set(CMAKE_REQUIRED_QUIET ON)
+        check_cxx_source_compiles(
+            "#if !__has_include(<glaze/glaze.hpp>)
+             #error Glaze is not on the default include path
+             #endif
+             int main() {}"
+            ERIKSLUND_HTTP_GLAZE_ON_DEFAULT_INCLUDE_PATH)
+    endblock()
+    if(NOT ERIKSLUND_HTTP_GLAZE_ON_DEFAULT_INCLUDE_PATH)
+        message(WARNING
+            "This build cannot be installed. Glaze was resolved from ${ERIKSLUND_HTTP_GLAZE_VIA} "
+            "rather than from a package, and <glaze/glaze.hpp> is not on the compiler's default "
+            "include path, so the installed headers would not compile. To install this library, "
+            "install Glaze's CMake package or put its headers on the default search path.")
+        # Without this, cmake --install would succeed and leave the prefix empty.
+        install(CODE [[message(FATAL_ERROR
+            "erikslund-http cannot be installed: its configure step did not find Glaze.")]])
+        set(ERIKSLUND_HTTP_INSTALL OFF)
+    endif()
+endif()
+
 if(ERIKSLUND_HTTP_INSTALL)
     # Preserve the erikslund::http alias in the installed package.
     set_target_properties(erikslund_http PROPERTIES EXPORT_NAME http)
@@ -364,34 +392,13 @@ if(ERIKSLUND_HTTP_INSTALL)
     write_basic_package_version_file(
         ${CMAKE_CURRENT_BINARY_DIR}/erikslund-http-config-version.cmake
         VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion)
+        # Before 1.0, a minor release may break its users.
+        COMPATIBILITY SameMinorVersion)
 
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/erikslund-http-config.cmake
                   ${CMAKE_CURRENT_BINARY_DIR}/erikslund-http-config-version.cmake
                   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedAssets.cmake
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/erikslund-http)
-
-    if(NOT ERIKSLUND_HTTP_GLAZE_FIND_DEPENDENCY)
-        # An installed consumer must find every promised public header.
-        include(CheckCXXSourceCompiles)
-        block()
-            set(CMAKE_REQUIRED_INCLUDES "")
-            set(CMAKE_REQUIRED_QUIET ON)
-            check_cxx_source_compiles(
-                "#if !__has_include(<glaze/glaze.hpp>)
-                 #error Glaze is not on the default include path
-                 #endif
-                 int main() {}"
-                ERIKSLUND_HTTP_GLAZE_ON_DEFAULT_INCLUDE_PATH)
-        endblock()
-        if(NOT ERIKSLUND_HTTP_GLAZE_ON_DEFAULT_INCLUDE_PATH)
-            message(FATAL_ERROR
-                "Glaze was resolved from ${ERIKSLUND_HTTP_GLAZE_VIA} rather than from a package, "
-                "and <glaze/glaze.hpp> is not on the compiler's default include path. This build "
-                "cannot install a usable package. Install Glaze's CMake package, put its headers "
-                "on the default search path, or configure with ERIKSLUND_HTTP_INSTALL=OFF.")
-        endif()
-    endif()
 endif()
 
 if(ERIKSLUND_HTTP_TLS_01)

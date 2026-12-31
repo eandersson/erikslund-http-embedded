@@ -39,12 +39,14 @@
 
 #include <doctest/doctest.h>
 
+#include "erikslund/http/metrics.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/tls.hpp"
 #include "support/test_client.hpp"
+#include "support/tls_credentials.hpp"
 
 namespace erikslund::http {
 namespace {
@@ -64,6 +66,10 @@ constexpr std::string_view kHttp11Protocol = "http/1.1";
 constexpr std::string_view kHttp2Protocol = "h2";
 
 constexpr int kOkStatus = 200;
+
+constexpr size_t kResettingClients = 8;
+constexpr std::chrono::milliseconds kTimeForAResetToArrive{50};
+constexpr double kFewerThanOneConnection = 0.5;
 
 constexpr std::string_view kFirstCommonName = "erikslund-http-first";
 constexpr std::string_view kSecondCommonName = "erikslund-http-second";
@@ -649,6 +655,35 @@ TEST_CASE("disconnects_a_plaintext_client_that_talks_to_the_tls_port") {
 
     TestClient recovered;
     CHECK(recovered.connect_tls(fixture->port(), offering(kHttp11Protocol)));
+}
+
+TEST_CASE("logs_nothing_when_tls_clients_reset_their_connections") {
+    std::atomic<size_t> arrived{0};
+    Router router;
+    router.get("/late", [&arrived](const Request&) {
+        arrived.fetch_add(1);
+        std::this_thread::sleep_for(kTimeForAResetToArrive);
+        return Response::text(std::string(kHelloBody));
+    });
+    MetricsRegistry registry{"resets"};
+    test::TestServer fixture(std::move(router),
+                             test::options_serving(test::tls_loopback_listener()));
+    fixture.server().install_metrics(registry);
+    fixture.start();
+
+    // Closing with the session tickets still unread makes the client's kernel send a reset.
+    for (size_t index = 0; index < kResettingClients; ++index) {
+        TestClient client;
+        REQUIRE(client.connect_tls(fixture.port()));
+        REQUIRE(client.send_raw(simple_request("GET", "/late")));
+        // A reset that overtakes the request would discard it before the server reads it.
+        REQUIRE(test::wait_until([&] { return arrived.load() == index + 1; }));
+    }
+
+    const Gauge& active = registry.gauge("connections_active", "registered by the server");
+    REQUIRE(test::wait_until([&] { return active.value() < kFewerThanOneConnection; }));
+    CHECK_MESSAGE(!fixture.log().contains(LogLevel::Error, "tls:"),
+                  "an ordinary disconnect used up the log budget for real failures");
 }
 
 TEST_CASE("does_not_leave_a_tls_client_hanging_on_the_plaintext_port") {

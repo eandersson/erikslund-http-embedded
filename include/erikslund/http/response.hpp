@@ -47,7 +47,9 @@ public:
 
     virtual void on_attached(std::shared_ptr<StreamNotifier> notifier) = 0;
 
-    // Called once on the reactor, even if never attached. Stop using the notifier on return.
+    // Called once on the reactor when a connection received the response, even if never attached.
+    // A response no connection receives only destroys the source. Stop using the notifier on
+    // return.
     virtual void on_detached() noexcept = 0;
 };
 

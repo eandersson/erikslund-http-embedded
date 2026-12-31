@@ -69,12 +69,12 @@ enum class ParseError : uint8_t {
     case ParseError::BodyTooLarge:
         return Status::ContentTooLarge;
     case ParseError::UnsupportedTransferEncoding:
+    case ParseError::UnknownMethod:
         return Status::NotImplemented;
     case ParseError::UnsupportedVersion:
-        return Status::MisdirectedRequest;
+        return Status::HttpVersionNotSupported;
     case ParseError::NeedsMoreData:
     case ParseError::MalformedRequestLine:
-    case ParseError::UnknownMethod:
     case ParseError::MalformedHeader:
     case ParseError::MissingHost:
     case ParseError::MalformedHost:
@@ -101,8 +101,8 @@ public:
     // Original, undecoded request target.
     [[nodiscard]] std::string_view raw_target() const noexcept { return raw_target_; }
 
-    // Percent-decoded and normalized. Always starts with '/', contains no escapes or NUL, and
-    // cannot traverse above root.
+    // Never percent-decoded: a request whose path contains '%' gets 400 before any handler runs.
+    // Always starts with '/', contains no NUL, and cannot traverse above root.
     [[nodiscard]] std::string_view path() const noexcept { return path_; }
 
     // Undecoded text after '?', excluding the separator.
@@ -125,6 +125,11 @@ public:
 
     [[nodiscard]] bool keep_alive() const noexcept { return keep_alive_; }
     [[nodiscard]] bool wants_gzip() const noexcept { return wants_gzip_; }
+
+    // Whether Accept-Encoding allows a body with this Content-Encoding value. Empty means an
+    // uncompressed body, which is allowed unless refused by "identity;q=0" or "*;q=0".
+    [[nodiscard]] bool accepts_encoding(std::string_view content_encoding) const;
+
     [[nodiscard]] bool is_secure() const noexcept { return is_secure_; }
 
     // Present only after successful client-certificate verification.

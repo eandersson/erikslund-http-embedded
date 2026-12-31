@@ -24,6 +24,9 @@ namespace {
 
 constexpr std::string_view kCounterSuffix = "_total";
 
+// The server's count of timed responses. Queries divide the _sum by a series of exactly this name.
+constexpr std::string_view kServerResponseCountName = "request_duration_seconds_count";
+
 constexpr std::string_view kCounterTypeName = "counter";
 constexpr std::string_view kGaugeTypeName = "gauge";
 
@@ -94,6 +97,14 @@ void validate_and_sort_labels(std::string_view name, Labels& labels) {
     full += '_';
     full += name;
     return full;
+}
+
+// Either spelling finds it, so code that asks for the name with _total still reads that series.
+[[nodiscard]] bool names_server_response_count(std::string_view name,
+                                               const Labels& labels) noexcept {
+    if (name.ends_with(kCounterSuffix))
+        name.remove_suffix(kCounterSuffix.size());
+    return labels.empty() && name == kServerResponseCountName;
 }
 
 [[nodiscard]] std::string escape_help(std::string_view help) {
@@ -194,8 +205,10 @@ void MetricsRegistry::require_room_for_series() const {
 }
 
 Counter& MetricsRegistry::counter(std::string_view name, std::string help, Labels labels) {
-    std::string full_name = qualified_name(prefix_, name);
-    if (!full_name.ends_with(kCounterSuffix))
+    const bool is_server_count = names_server_response_count(name, labels);
+    std::string full_name =
+        qualified_name(prefix_, is_server_count ? kServerResponseCountName : name);
+    if (!is_server_count && !full_name.ends_with(kCounterSuffix))
         full_name += kCounterSuffix;
     validate_and_sort_labels(full_name, labels);
 
@@ -256,6 +269,8 @@ void MetricsRegistry::gauge_fn(std::string_view name, std::string help,
                                std::function<double()> producer, Labels labels) {
     std::string full_name = qualified_name(prefix_, name);
     validate_and_sort_labels(full_name, labels);
+    if (!producer)
+        throw ServerError(std::format("computed gauge '{}' has an empty producer", full_name));
     auto shared_producer = std::make_shared<const std::function<double()>>(std::move(producer));
 
     std::shared_ptr<ProducerSlot> replaced_slot;

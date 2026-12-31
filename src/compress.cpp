@@ -118,7 +118,7 @@ bool response_varies_on_accept_encoding(std::string_view content_type,
     return media_type_is_compressible(content_type);
 }
 
-bool gzip_compress(std::string_view body, std::string& out) {
+bool gzip_compress(std::string_view body, std::string& out, GzipExpansion expansion) {
     out.clear();
     if (body.size() < kMinimumCompressibleBodyBytes || body.size() > kMaximumCompressibleBodyBytes)
         return false;
@@ -143,7 +143,7 @@ bool gzip_compress(std::string_view body, std::string& out) {
     }
     out.resize(bound - static_cast<size_t>(stream.avail_out));
 
-    if (out.size() >= body.size()) {
+    if (out.size() >= body.size() && expansion == GzipExpansion::Refuse) {
         std::string{}.swap(out);
         return false;
     }
@@ -158,7 +158,7 @@ bool response_varies_on_accept_encoding(std::string_view, std::string_view, size
     return false;
 }
 
-bool gzip_compress(std::string_view, std::string& out) {
+bool gzip_compress(std::string_view, std::string& out, GzipExpansion) {
     out.clear();
     return false;
 }

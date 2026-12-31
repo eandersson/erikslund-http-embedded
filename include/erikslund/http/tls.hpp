@@ -99,8 +99,10 @@ struct TlsOptions {
     bool enabled = false;
 
     // PEM chain starts with the leaf certificate. Each certificate needs an ML-DSA-87, ECDSA P-384
-    // or P-521, or 3072-bit or larger RSA key, signed with SHA-384 or stronger; a self-signed
-    // root's own signature is exempt. start() and reload_tls() name the first that falls short.
+    // or P-521, or 3072-bit or larger RSA key, and a signature such a key made with SHA-384 or
+    // stronger; a self-signed root's own signature is exempt. An issuer left out of the chain is
+    // judged by the length of its signature, which gives away RSA below 3072 bits and curves of
+    // 320 bits or less. start() and reload_tls() name the weak one closest to the root.
     std::string certificate_chain_file{};
     std::string private_key_file{};
 
@@ -118,6 +120,8 @@ struct TlsOptions {
 
     // Requires client_ca_file and a current CRL for every CA in the chain. A reload ends every
     // open connection, revoked or not, because revocation is checked only at the handshake.
+    // A CA's newer CRL replaces its older one of the same scope, but any lapsed CRL in the file is
+    // still refused.
     std::string client_crl_file{};
 
     // When false, offered certificates are verified but may be absent.

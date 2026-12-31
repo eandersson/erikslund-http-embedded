@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <functional>
 #include <latch>
 #include <limits>
 #include <string>
@@ -408,6 +409,31 @@ TEST_CASE("the_total_suffix_is_not_doubled_when_the_caller_supplied_it") {
     CHECK_FALSE(exposition.contains(kDoubledCounterSuffix));
 }
 
+TEST_CASE("a_counter_an_application_names_count_gains_the_suffix_like_any_other") {
+    MetricsRegistry registry{std::string(kPrefix)};
+    Counter& retries = registry.counter("retry_count", "Retries made.");
+    retries.increment();
+    static_cast<void>(registry.gauge("retry_count", "Retries under way."));
+
+    CHECK_MESSAGE(&registry.counter("retry_count_total", "Retries made.") == &retries,
+                  "both spellings have to name one series");
+    CHECK(has_line(registry.prometheus(), std::format("{}_retry_count_total 1", kPrefix)));
+}
+
+TEST_CASE("only_the_unlabelled_server_count_keeps_its_ending_and_both_spellings_find_it") {
+    const std::string count_name = "request_duration_seconds_count";
+    MetricsRegistry registry{std::string(kPrefix)};
+    Counter& timed = registry.counter(count_name, "Responses timed.");
+    timed.increment();
+    CHECK(&registry.counter(count_name + "_total", "Responses timed.") == &timed);
+
+    registry.counter(count_name, "By route.", {{"route", "/a"}}).increment();
+    const std::string exposition = registry.prometheus();
+    CHECK(has_line(exposition, std::format("{}_{} 1", kPrefix, count_name)));
+    CHECK(has_line(exposition,
+                   std::format("{}_{}_total{{route=\"/a\"}} 1", kPrefix, count_name)));
+}
+
 TEST_CASE("a_gauge_name_never_gains_the_total_suffix") {
     MetricsRegistry registry{std::string(kPrefix)};
     Gauge& connections =
@@ -701,6 +727,15 @@ TEST_CASE("rejects_a_stored_gauge_on_a_series_that_is_already_computed") {
     CHECK_THROWS_AS(static_cast<void>(registry.gauge(std::string(kUptimeName),
                                                      std::string(kUptimeHelp))),
                     ServerError);
+}
+
+TEST_CASE("rejects_a_computed_gauge_with_an_empty_producer_before_any_scrape") {
+    MetricsRegistry registry{std::string(kPrefix)};
+
+    CHECK_THROWS_AS(registry.gauge_fn(std::string(kUptimeName), std::string(kUptimeHelp),
+                                      std::function<double()>{}),
+                    ServerError);
+    CHECK(registry.prometheus().empty());
 }
 
 TEST_CASE("a_rejected_registration_leaves_the_registry_intact_and_usable") {

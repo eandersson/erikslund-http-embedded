@@ -22,6 +22,8 @@
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
 #include "erikslund/http/server.hpp"
+#include "internal/socket.hpp"
+#include "internal/unique_fd.hpp"
 #include "support/kernel_sockets.hpp"
 #include "support/test_client.hpp"
 
@@ -51,6 +53,18 @@ constexpr char kBodyByte = 'q';
 
 constexpr int kTinyReceiveBufferBytes = 2'048;
 constexpr size_t kNeverReadingPeers = 4;
+
+// Far past the body limit and past what both ends' socket buffers hold.
+constexpr size_t kRefusedUploadBytes = 5'242'880;
+constexpr size_t kUploadLimitBytes = 65'536;
+constexpr int kOkStatus = 200;
+constexpr int kContentTooLargeStatus = 413;
+constexpr int kHeaderFieldsTooLargeStatus = 431;
+constexpr std::string_view kSinkRoute = "/sink";
+
+// Covers the headers in front of a body, and less than a refused header block leaves behind.
+constexpr size_t kReadBufferSlackBytes = 8'192;
+
 constexpr unsigned kOneRequestPerConnection = 1;
 
 constexpr std::chrono::milliseconds kBriefWriteTimeout{400};
@@ -93,6 +107,7 @@ enum class Ending : uint8_t { ClosingResponse, LastAllowedResponse, WriteTimeout
         return Response::borrowed(stalling_body(), kOctetStreamContentType);
     });
     router.get(kPingRoute, [](const Request&) { return Response::text(std::string(kPingBody)); });
+    router.post(kSinkRoute, [](const Request&) { return Response::text(std::string(kPingBody)); });
     return router;
 }
 
@@ -240,6 +255,75 @@ TEST_CASE("a reader that pauses before taking a response that closes its connect
     CHECK(reader.wait_for_close(kReadBound));
 }
 
+TEST_CASE("a client that sends its whole refused upload before reading still gets the refusal") {
+    bool over_tls = false;
+    SUBCASE("over plaintext") {}
+#if ERIKSLUND_HTTP_TLS
+    SUBCASE("over TLS") { over_tls = true; }
+#endif
+
+    ServerOptions options = loopback_options();
+    options.limits.max_body_bytes = kUploadLimitBytes;
+#if ERIKSLUND_HTTP_TLS
+    if (over_tls)
+        use_test_certificate(options.listeners.front());
+#endif
+    TestServer fixture(close_router(), std::move(options));
+    fixture.start();
+
+    TestClient uploader;
+    REQUIRE(connect_peer(uploader, fixture.port(), over_tls));
+    const std::string upload(kRefusedUploadBytes, kBodyByte);
+    REQUIRE_MESSAGE(uploader.send_raw(simple_request("POST", kPingRoute, {}, upload)),
+                    "the server reset the connection in the middle of the upload");
+
+    const std::optional<HttpResponse> refusal = uploader.read_response(kReadBound);
+    REQUIRE_MESSAGE(refusal.has_value(), "the refusal was lost to a connection reset");
+    CHECK(refusal->status_code == kContentTooLargeStatus);
+    CHECK(uploader.wait_for_close(kReadBound));
+}
+
+TEST_CASE("a refused client that stays connected gives its buffer budget to other requests") {
+    ServerOptions options = loopback_options();
+    options.limits.max_body_bytes = kUploadLimitBytes;
+    // Room for one body and little more, so the budget of a refused header block is missed.
+    options.max_buffered_request_bytes = kUploadLimitBytes + kReadBufferSlackBytes;
+    TestServer fixture(close_router(), std::move(options));
+    fixture.start();
+
+    TestClient refused;
+    REQUIRE(refused.connect(fixture.port()));
+    const std::string padding(kDefaultMaxHeaderBlockBytes, kBodyByte);
+    const std::optional<HttpResponse> refusal = refused.request(
+        simple_request("GET", kPingRoute, std::format("X-Padding: {}\r\n", padding)));
+    REQUIRE(refusal.has_value());
+    REQUIRE(refusal->status_code == kHeaderFieldsTooLargeStatus);
+
+    TestClient other;
+    REQUIRE(other.connect(fixture.port()));
+    const std::optional<HttpResponse> served = other.request(simple_request(
+        "POST", kSinkRoute, {}, std::string(kUploadLimitBytes, kBodyByte)));
+    REQUIRE(served.has_value());
+    CHECK(served->status_code == kOkStatus);
+}
+
+TEST_CASE("a refused client that never stops sending is cut off") {
+    ServerOptions options = loopback_options();
+    options.limits.max_body_bytes = kUploadLimitBytes;
+    options.write_timeout = kBriefWriteTimeout;
+    TestServer fixture(close_router(), std::move(options));
+    fixture.start();
+
+    TestClient uploader;
+    REQUIRE(uploader.connect(fixture.port()));
+    REQUIRE(uploader.send_raw(simple_request(
+        "POST", kPingRoute, std::format("Content-Length: {}\r\n", kRefusedUploadBytes))));
+
+    const std::string more(kUploadLimitBytes, kBodyByte);
+    CHECK_MESSAGE(wait_until([&] { return !uploader.send_raw(more, kSettleBound); }, kSettleBound),
+                  "the server kept reading a refused upload without end");
+}
+
 TEST_CASE("a reader that shuts its sending side and then pauses still gets all of its response") {
     std::string request = simple_request("GET", kQueuedRoute, kCloseHeader);
     bool over_tls = false;
@@ -287,6 +371,36 @@ TEST_CASE("a reader that shuts its sending side and then pauses still gets all o
                               "body bytes",
                               kReaderPause.count(), response->body.size(), kQueuedBodyBytes));
     CHECK(reader.wait_for_close(kReadBound));
+}
+
+[[nodiscard]] std::optional<int> receive_buffer_of(int socket) {
+    int bytes = 0;
+    socklen_t length = sizeof(bytes);
+    if (::getsockopt(socket, SOL_SOCKET, SO_RCVBUF, &bytes, &length) != 0)
+        return std::nullopt;
+    return bytes;
+}
+
+TEST_CASE("an accepted connection lets the kernel hold only a bounded amount of unread input") {
+    TestServer fixture(close_router());
+    fixture.start();
+
+    TestClient client;
+    REQUIRE(client.connect(fixture.port()));
+    REQUIRE(client.request(simple_request("GET", kPingRoute)).has_value());
+
+    const std::optional<int> server_end = test::server_end_of(fixture.port(), client.local_port());
+    REQUIRE_MESSAGE(server_end.has_value(), "the server's end of the connection was not found");
+    // The kernel caps the size at net.core.rmem_max, so a second socket shows what it grants here.
+    const internal::UniqueFd reference(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    REQUIRE(static_cast<bool>(reference));
+    const int requested = internal::kReceiveBufferBytes;
+    REQUIRE(::setsockopt(reference.get(), SOL_SOCKET, SO_RCVBUF, &requested,
+                         sizeof(requested)) == 0);
+    const std::optional<int> granted = receive_buffer_of(reference.get());
+    REQUIRE(granted.has_value());
+    CHECK_MESSAGE(receive_buffer_of(*server_end) == granted,
+                  "any other size is one the kernel picked and may still grow");
 }
 
 TEST_CASE("an accepted connection lets the kernel give up on unacknowledged bytes only after the "

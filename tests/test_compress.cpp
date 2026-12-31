@@ -10,12 +10,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #define ZLIB_CONST
 #include <zlib.h>
 
 #include <doctest/doctest.h>
 
+#include "erikslund/http/assets.hpp"
 #include "erikslund/http/request.hpp"
 #include "erikslund/http/response.hpp"
 #include "erikslund/http/router.hpp"
@@ -64,6 +66,7 @@ constexpr size_t kJustOverMinimumBytes = kMinimumCompressibleBodyBytes + 1;
 
 constexpr int kOkStatus = 200;
 constexpr int kNotModifiedStatus = 304;
+constexpr int kNotAcceptableStatus = 406;
 
 [[nodiscard]] std::string html_body_of_exactly(size_t bytes) {
     std::string body = "<!doctype html><title>erikslund status</title><table>\n";
@@ -386,6 +389,87 @@ TEST_CASE("a_derived_304_keeps_every_vary_dimension_of_the_compressible_response
     CHECK(conditional->body.empty());
     CHECK_MESSAGE(conditional->header_value(kVaryField) == kCombinedVaryValue,
                   "a cache must key the 304 on both language and content coding");
+}
+
+TEST_CASE("a_mounted_asset_revalidates_with_the_etag_and_vary_of_its_full_response") {
+    static const std::string kPage = html_body_of_exactly(kCompressibleBodyBytes);
+    static const std::array<Asset, 1> kAssets{Asset{
+        .path = "/page.html", .content_type = kHtmlContentType, .bytes = kPage, .etag = "\"v1\""}};
+    Router router;
+    router.mount("/assets", AssetBundle(kAssets));
+    const auto fixture = started_test_server(std::move(router));
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+
+    std::string_view encoding_header = kGzipRequestHeader;
+    std::string_view expected_etag = "W/\"v1\"";
+    SUBCASE("for a client that accepts gzip") {}
+    SUBCASE("for a client that does not") {
+        encoding_header = kIdentityRequestHeader;
+        expected_etag = "\"v1\"";
+    }
+    const std::optional<HttpResponse> full =
+        client.request(simple_request("GET", "/assets/page.html", encoding_header));
+    REQUIRE(full.has_value());
+    CHECK(full->status_code == kOkStatus);
+    CHECK(full->header_value("ETag") == expected_etag);
+    CHECK(full->header_value(kVaryField) == kAcceptEncodingField);
+
+    const std::optional<HttpResponse> revalidated = client.request(simple_request(
+        "GET", "/assets/page.html",
+        std::format("{}If-None-Match: {}\r\n", encoding_header, expected_etag)));
+    REQUIRE(revalidated.has_value());
+    CHECK(revalidated->status_code == kNotModifiedStatus);
+    CHECK(revalidated->body.empty());
+    for (const std::string_view field : {std::string_view("ETag"), kVaryField,
+                                         std::string_view("Cache-Control")}) {
+        CAPTURE(field);
+        CHECK(revalidated->header_value(field) == full->header_value(field));
+    }
+}
+
+TEST_CASE("a_client_that_refuses_the_plain_bytes_never_receives_them_from_a_mount") {
+    static const std::string kPage = html_body_of_exactly(kCompressibleBodyBytes);
+    static const std::string kDense = dense_body_of(kCompressibleBodyBytes);
+    static const std::string kTiny = html_body_of_exactly(kJustUnderMinimumBytes);
+    static const std::array<Asset, 4> kAssets{
+        Asset{.path = "/dense.txt", .content_type = "text/plain", .bytes = kDense},
+        Asset{.path = "/image.png", .content_type = kPngContentType, .bytes = kDense},
+        Asset{.path = "/page.html", .content_type = kHtmlContentType, .bytes = kPage},
+        Asset{.path = "/tiny.html", .content_type = kHtmlContentType, .bytes = kTiny},
+    };
+    Router router;
+    router.mount("/assets", AssetBundle(kAssets));
+    const auto fixture = started_test_server(std::move(router));
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+
+    for (const std::string_view refusal : {"identity;q=0", "*;q=0"}) {
+        CAPTURE(refusal);
+        const std::string gzip_only = std::format("Accept-Encoding: gzip, {}\r\n", refusal);
+        // Dense bytes grow under gzip, which is then still the only form this client takes.
+        for (const Asset* const asset : {&kAssets[0], &kAssets[2]}) {
+            CAPTURE(asset->path);
+            const std::optional<HttpResponse> answer = client.request(
+                simple_request("GET", std::format("/assets{}", asset->path), gzip_only));
+            REQUIRE(answer.has_value());
+            CHECK(answer->status_code == kOkStatus);
+            CHECK(answer->header_value(kContentEncodingField) == kGzipCoding);
+            CHECK(gunzip(answer->body) == asset->bytes);
+        }
+        for (const Asset* const asset : {&kAssets[1], &kAssets[3]}) {
+            CAPTURE(asset->path);
+            const std::optional<HttpResponse> answer = client.request(
+                simple_request("GET", std::format("/assets{}", asset->path), gzip_only));
+            REQUIRE(answer.has_value());
+            CHECK(answer->status_code == kNotAcceptableStatus);
+        }
+
+        const std::optional<HttpResponse> nothing_fits = client.request(simple_request(
+            "GET", "/assets/page.html", std::format("Accept-Encoding: br, {}\r\n", refusal)));
+        REQUIRE(nothing_fits.has_value());
+        CHECK(nothing_fits->status_code == kNotAcceptableStatus);
+    }
 }
 
 TEST_CASE("head_declares_the_same_length_and_coding_the_matching_get_would_have_sent") {

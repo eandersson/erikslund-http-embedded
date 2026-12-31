@@ -52,6 +52,7 @@ constexpr std::string_view kHelloBody = "hello, world\n";
 constexpr std::string_view kOctetStreamContentType = "application/octet-stream";
 
 constexpr int kOkStatus = 200;
+constexpr int kNotModifiedStatus = 304;
 constexpr int kBadRequestStatus = 400;
 constexpr int kContentTooLargeStatus = 413;
 constexpr int kHeaderFieldsTooLargeStatus = 431;
@@ -70,6 +71,12 @@ constexpr std::chrono::milliseconds kRelaxedPhaseTimeout{30'000};
 constexpr size_t kSmallBodyLimitBytes = 1'024;
 constexpr size_t kSmallHeaderBlockLimitBytes = 2'048;
 constexpr size_t kOversizedDeclaredLength = 65'536;
+
+constexpr std::string_view kExpectField = "Expect: 100-continue\r\n";
+constexpr int kContinueStatus = 100;
+
+// Long enough for an interim response to arrive if the server sent one.
+constexpr std::chrono::milliseconds kSilenceBound{300};
 constexpr size_t kHeaderPaddingFieldCount = 64;
 constexpr size_t kHeaderPaddingValueBytes = 96;
 
@@ -575,6 +582,95 @@ TEST_CASE("answers_a_body_larger_than_the_configured_limit_with_413_and_closes")
     CHECK(serves_a_plain_request(fixture->port()));
 }
 
+TEST_CASE("asks_for_the_body_of_a_request_that_waits_for_permission_to_send_it") {
+    const auto fixture = started_test_server(make_test_router());
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    const std::string body(kSmallBodyLimitBytes, 'e');
+    std::string expect_fields(kExpectField);
+    SUBCASE("as the only expectation") {}
+    SUBCASE("as the last member of a list") {
+        expect_fields = "Expect: x-trace=1, 100-Continue\r\n";
+    }
+    SUBCASE("as the first member of a list") {
+        expect_fields = "Expect: 100-continue ,\r\n";
+    }
+    SUBCASE("after a member whose quoted value holds a comma and an escaped quote") {
+        expect_fields = "Expect: note=\"a, \\\" b\", 100-continue\r\n";
+    }
+    SUBCASE("in a second field line") {
+        expect_fields = std::format("Expect: x-trace=1\r\n{}", kExpectField);
+    }
+    REQUIRE(client.send_raw(
+        simple_request("POST", "/echo",
+                       std::format("Content-Length: {}\r\n{}", body.size(), expect_fields))));
+
+    const std::optional<HttpResponse> interim = client.read_head();
+    REQUIRE_MESSAGE(interim.has_value(), "the client was never told to send its body");
+    CHECK(interim->status_code == kContinueStatus);
+    CHECK(client.buffered().empty());
+
+    const std::optional<HttpResponse> response = client.request(body);
+    REQUIRE(response.has_value());
+    CHECK(response->status_code == kOkStatus);
+    CHECK(response->body == body);
+
+    const std::optional<HttpResponse> next = client.request(simple_request("GET", "/hello"));
+    REQUIRE_MESSAGE(next.has_value(), "the connection did not survive the interim response");
+    CHECK(next->status_code == kOkStatus);
+}
+
+TEST_CASE("sends_no_interim_response_that_the_client_did_not_need_or_cannot_read") {
+    ServerOptions options = loopback_options();
+    options.limits.max_body_bytes = kSmallBodyLimitBytes;
+    const auto fixture = started_test_server(make_test_router(), std::move(options));
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+
+    SUBCASE("when the body arrived together with the headers") {
+        const std::optional<HttpResponse> response =
+            client.request(simple_request("POST", "/echo", kExpectField, "body"));
+        REQUIRE(response.has_value());
+        CHECK(response->status_code == kOkStatus);
+        CHECK(response->body == "body");
+    }
+    SUBCASE("when the declared body is refused") {
+        const std::optional<HttpResponse> response = client.request(
+            simple_request("POST", "/echo",
+                           std::format("Content-Length: {}\r\n{}", kOversizedDeclaredLength,
+                                       kExpectField)));
+        REQUIRE(response.has_value());
+        CHECK(response->status_code == kContentTooLargeStatus);
+    }
+    SUBCASE("when it expects something else") {
+        std::string_view expectation = "100-continue-later";
+        SUBCASE("with a longer name") {}
+        SUBCASE("whose quoted value mentions the interim response") {
+            expectation = "note=\"a, 100-continue, b\"";
+        }
+        SUBCASE("whose quoted value mentions it after an escaped quote") {
+            expectation = "note=\"a\\\", 100-continue, b\"";
+        }
+        REQUIRE(client.send_raw(simple_request(
+            "POST", "/echo",
+            std::format("Content-Length: 4\r\nExpect: {}\r\n", expectation))));
+        CHECK(client.read_some(kSilenceBound).empty());
+        const std::optional<HttpResponse> response = client.request("body");
+        REQUIRE(response.has_value());
+        CHECK(response->status_code == kOkStatus);
+        CHECK(response->body == "body");
+    }
+    SUBCASE("when the client speaks HTTP/1.0") {
+        REQUIRE(client.send_raw(std::format(
+            "POST /echo HTTP/1.0\r\nContent-Length: 4\r\n{}\r\n", kExpectField)));
+        CHECK(client.read_some(kSilenceBound).empty());
+        const std::optional<HttpResponse> response = client.request("body");
+        REQUIRE(response.has_value());
+        CHECK(response->status_code == kOkStatus);
+        CHECK(response->body == "body");
+    }
+}
+
 TEST_CASE("answers_a_header_block_larger_than_the_configured_limit_with_431_and_closes") {
     ServerOptions options = loopback_options();
     options.limits.max_header_block_bytes = kSmallHeaderBlockLimitBytes;
@@ -619,6 +715,93 @@ TEST_CASE("names_the_limit_the_peer_actually_exceeded_when_a_body_arrives_with_i
                               body.size(), body_limit));
     CHECK(response->status_code == kOkStatus);
     CHECK(response->body == body);
+}
+
+TEST_CASE("a_refused_head_request_gets_the_refusal_without_its_body") {
+    ServerOptions options = loopback_options();
+    options.limits.max_body_bytes = kSmallBodyLimitBytes;
+    options.limits.max_header_block_bytes = kSmallHeaderBlockLimitBytes;
+    options.request_deadline = kSlowlorisRequestDeadline;
+    const auto fixture = started_test_server(make_test_router(), std::move(options));
+
+    struct Refusal {
+        std::string after_method;
+        std::string_view status_line;
+    };
+    const std::array<Refusal, 7> refusals{{
+        {" /a%20b HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 400"},
+        {" / HTTP/1.1\r\nHost: x", "HTTP/1.1 408"},
+        {std::format(" / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                     kOversizedDeclaredLength),
+         "HTTP/1.1 413"},
+        {" / HTTP/1.1\r\nX-Padding: " + std::string(kSmallHeaderBlockLimitBytes, 'p'),
+         "HTTP/1.1 431"},
+        {" / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 501"},
+        {" / HTTP/2.0\r\nHost: x\r\n\r\n", "HTTP/1.1 505"},
+        // The method counts although the line it leads cannot be parsed.
+        {" / HTTP/1.1 extra\r\n\r\n", "HTTP/1.1 400"},
+    }};
+    const auto refusal_of = [&fixture](const std::string& wire) {
+        TestClient client;
+        REQUIRE(client.connect(fixture->port()));
+        REQUIRE(client.send_raw(wire));
+        return client.read_until_closed(kSlowlorisDisconnectBound);
+    };
+    for (const Refusal& refusal : refusals) {
+        CAPTURE(refusal.after_method);
+        for (const std::string_view prologue : {"", "\r\n"}) {
+            CAPTURE(prologue);
+            const std::string to_head =
+                refusal_of(std::format("{}HEAD{}", prologue, refusal.after_method));
+            CHECK(to_head.starts_with(refusal.status_line));
+            CHECK(to_head.contains("\r\nContent-Length: "));
+            CHECK(to_head.find(test::kHeaderTerminator) + test::kHeaderTerminator.size() ==
+                  to_head.size());
+        }
+        const std::string to_get = refusal_of("GET" + refusal.after_method);
+        CHECK(to_get.starts_with(refusal.status_line));
+        CHECK_FALSE_MESSAGE(to_get.ends_with(test::kHeaderTerminator),
+                            "any other method is told why in a body");
+    }
+}
+
+TEST_CASE("a_refusal_follows_the_method_of_its_own_request_on_a_pipelined_connection") {
+    const auto fixture = started_test_server(make_test_router());
+    const auto last_response_to = [&fixture](std::string_view first, std::string_view refused) {
+        TestClient client;
+        REQUIRE(client.connect(fixture->port()));
+        REQUIRE(client.send_raw(simple_request(first, "/hello") +
+                                simple_request(refused, "/a%20b")));
+        const std::string received = client.read_until_closed();
+        const size_t refusal = received.find("HTTP/1.1 400");
+        REQUIRE(refusal != std::string::npos);
+        return received.substr(refusal);
+    };
+    CHECK(last_response_to("GET", "HEAD").ends_with(test::kHeaderTerminator));
+    CHECK_FALSE(last_response_to("HEAD", "GET").ends_with(test::kHeaderTerminator));
+}
+
+TEST_CASE("tells_an_unsupported_method_and_version_apart_from_a_malformed_request") {
+    const auto fixture = started_test_server(make_test_router());
+    struct Refusal {
+        std::string_view wire;
+        int status_code;
+    };
+    constexpr std::array<Refusal, 4> kRefusals{{
+        {"PROPFIND / HTTP/1.1\r\nHost: x\r\n\r\n", 501},
+        {"get / HTTP/1.1\r\nHost: x\r\n\r\n", 501},
+        {"GET / HTTP/3.0\r\nHost: x\r\n\r\n", 505},
+        {"G@T / HTTP/1.1\r\nHost: x\r\n\r\n", kBadRequestStatus},
+    }};
+    for (const Refusal& refusal : kRefusals) {
+        CAPTURE(refusal.wire);
+        TestClient client;
+        REQUIRE(client.connect(fixture->port()));
+        const std::optional<HttpResponse> response = client.request(std::string(refusal.wire));
+        REQUIRE(response.has_value());
+        CHECK(response->status_code == refusal.status_code);
+        CHECK(response->header_value("Connection") == "close");
+    }
 }
 
 TEST_CASE("answers_a_garbage_request_line_with_400") {
@@ -1208,6 +1391,32 @@ TEST_CASE("repeated_head_requests_to_a_streaming_route_leave_no_source_attached_
     CHECK(serves_a_plain_request(fixture->port()));
 }
 
+TEST_CASE("a stream answered with a 304 releases its source and leaves the connection open") {
+    std::atomic<int> outstanding{0};
+    std::atomic<int> attached{0};
+
+    Router router = make_test_router();
+    router.get(std::string(kStreamRoute), [&outstanding, &attached](const Request&) {
+        return Response::stream(std::make_shared<CountedStream>(outstanding, attached))
+            .header("ETag", "\"v1\"");
+    });
+    const auto fixture = started_test_server(std::move(router));
+
+    TestClient client;
+    REQUIRE(client.connect(fixture->port()));
+    for (const std::string_view method : {"GET", "HEAD", "GET"}) {
+        CAPTURE(method);
+        const std::optional<HttpResponse> answer = client.request(
+            simple_request(method, kStreamRoute, "If-None-Match: \"v1\"\r\n"),
+            test::kDefaultResponseTimeout, BodyExpectation::HeadRequest);
+        REQUIRE(answer.has_value());
+        CHECK(answer->status_code == kNotModifiedStatus);
+        CHECK_MESSAGE(outstanding.load() == 0,
+                      "whatever feeds the source was never told that nobody will read it");
+    }
+    CHECK(attached.load() == 0);
+}
+
 TEST_CASE("a stream whose head is still queued when stop arrives is closed and never attached") {
     auto source = std::make_shared<SilentStream>();
     Router router;
@@ -1276,6 +1485,17 @@ TEST_CASE("an oversized exception message reaches the log cut to a bounded size"
     CHECK_MESSAGE(lines.front().size() <= kBoundedLogLineBytes,
                   std::format("a {} byte exception produced a {} byte log line",
                               kOversizedExceptionBytes, lines.front().size()));
+}
+
+TEST_CASE("a handler failure is still logged after other lines used up the peer log limit") {
+    CapturedLog log;
+    internal::Logger logger(log.sink());
+    for (unsigned line = 0; line <= internal::kPeerLogBurst; ++line)
+        logger.write_peer(LogLevel::Error, "peer noise");
+
+    logger.write_handler_failure(kForgedLogLineMarker);
+
+    CHECK(log.contains(LogLevel::Error, kForgedLogLineMarker));
 }
 
 TEST_CASE("a peer that keeps triggering an exception cannot flood the operator log") {

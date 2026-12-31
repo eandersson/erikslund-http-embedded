@@ -95,15 +95,17 @@ struct ServerOptions {
 
     // Process-wide, with a reserve for loopback and Unix peers. At capacity a newcomer displaces
     // first a response or close whose peer acknowledged nothing for first_byte_timeout, then the
-    // busiest source's oldest idle connection, and last a close its peer is still taking.
+    // busiest source's oldest idle connection, and last a close its peer is still taking. When
+    // none is left, a newcomer from a quieter source takes the busiest source's longest write.
     //
-    // Memory: about max_connections x (largest response + kernel send queue), plus about 75 KB
-    // per TLS connection; /metrics holds one plain and one gzip rendering per cache window.
+    // Memory: about max_connections x (largest response + kernel send queue + up to 256 KiB of
+    // unread input in the kernel), plus about 75 KB per TLS connection; /metrics holds one plain
+    // and one gzip rendering per cache window.
     unsigned max_connections = kDefaultMaxConnections;
 
     // TCP only. A source at capacity displaces only its own connections: a peer silent for
-    // first_byte_timeout first, a close its peer is still taking last. A response still being
-    // written to a peer that keeps acknowledging is never displaced.
+    // first_byte_timeout first, a close its peer is still taking last. It never displaces its own
+    // response while that is still being written to a peer that keeps acknowledging.
     unsigned max_connections_per_source = kDefaultMaxConnectionsPerSource;
 
     unsigned source_ipv4_prefix_bits = kDefaultSourceIpv4PrefixBits;
@@ -126,9 +128,13 @@ struct ServerOptions {
 
     // Caps kernel send-queue memory at max_connections send buffers: a response gets this long to
     // be written, and a closing connection this long in its slot for its peer to take the rest.
-    // Then unacknowledged response bytes are reset, never left to an orphaned socket.
+    // Then unacknowledged response bytes are reset, never left to an orphaned socket. A client
+    // still sending a refused request gets this long, and at most 16 MiB, to finish and read why.
     std::chrono::milliseconds write_timeout = kDefaultWriteTimeout;
     std::chrono::milliseconds keep_alive_idle = kDefaultKeepAliveIdle;
+
+    // End-to-end budget for one request. An upload moves at most about 128 KiB per network round
+    // trip, so a larger max_body_bytes may need a longer budget here and in body_timeout.
     std::chrono::milliseconds request_deadline = kDefaultRequestDeadline;
 
     // Time without peer ACKs. A peer hangup or write half-close ends the stream immediately.

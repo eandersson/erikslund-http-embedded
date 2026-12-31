@@ -134,7 +134,7 @@ public:
     Router& del(std::string_view pattern, Handler handler);
     Router& options(std::string_view pattern, Handler handler);
 
-    // Assets must outlive the Router. Explicitly refused encodings produce 406.
+    // Assets must outlive the Router. A client that does not accept an asset's encoding gets 406.
     Router& mount(std::string_view prefix, const AssetBundle& bundle,
                   AssetCaching caching = AssetCaching::Revalidate);
 
@@ -149,6 +149,8 @@ public:
 
     // Tries middleware, exact routes, dynamic routes, mounts, then fallback.
     // Method mismatches return 405 with Allow; handler exceptions become 500.
+    // A matching If-None-Match still returns the full response: the Server makes the 304 from it,
+    // unless it is a stream without an ETag.
     [[nodiscard]] Response dispatch(Request& request) const;
     [[nodiscard]] Response dispatch(Request& request, DispatchFailureObserver observer) const;
 

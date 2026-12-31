@@ -57,9 +57,19 @@ constexpr std::string_view kLiveScriptText =
     "    if (!Array.isArray(updates)) return;\n"
     "    const nextRows = document.createDocumentFragment();\n"
     "    for (const update of updates) {\n"
+    "      const row = document.createElement(\"tr\");\n"
+    "      if (typeof update?.section === \"string\") {\n"
+    "        const cell = document.createElement(\"td\");\n"
+    "        const heading = document.createElement(\"strong\");\n"
+    "        cell.colSpan = 2;\n"
+    "        heading.textContent = update.section;\n"
+    "        cell.append(heading);\n"
+    "        row.append(cell);\n"
+    "        nextRows.append(row);\n"
+    "        continue;\n"
+    "      }\n"
     "      if (!update || typeof update.label !== \"string\" ||\n"
     "          typeof update.value !== \"string\") return;\n"
-    "      const row = document.createElement(\"tr\");\n"
     "      const label = document.createElement(\"td\");\n"
     "      const value = document.createElement(\"td\");\n"
     "      label.textContent = update.label;\n"
@@ -73,7 +83,7 @@ constexpr std::string_view kLiveScriptText =
     "  });\n"
     "})();\n";
 constexpr std::string_view kLiveScriptCspHashSource =
-    "'sha256-QqFlhp2qcNvjz3NKBAPEc2Z6SzpfHaQzpX7XA1i95oo='";
+    "'sha256-5gjTgoFXaox0lO51rC6Z2VGQvHmdQq6AqsdQbtIJN5Q='";
 
 constexpr std::string_view kUptimeLabel = "uptime";
 constexpr std::string_view kUptimeValue = "1d 2h 3m 4s";

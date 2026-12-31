@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -17,7 +18,11 @@ inline constexpr size_t kMaximumCompressibleBodyBytes = 8'388'608;
                                                       std::string_view content_encoding,
                                                       size_t body_bytes) noexcept;
 
-// On failure or expansion, returns false and leaves out empty.
-[[nodiscard]] bool gzip_compress(std::string_view body, std::string& out);
+// Whether a body that gzip does not make smaller is still wanted in that form.
+enum class GzipExpansion : uint8_t { Refuse, Keep };
+
+// On failure or refused expansion, returns false and leaves out empty.
+[[nodiscard]] bool gzip_compress(std::string_view body, std::string& out,
+                                 GzipExpansion expansion = GzipExpansion::Refuse);
 
 } // namespace erikslund::http::internal

@@ -281,7 +281,7 @@ std::string_view config_error_message(ConfigError error) noexcept {
     case ConfigError::NotFound:
         return "the configuration file does not exist";
     case ConfigError::Unreadable:
-        return "the configuration file exists but could not be read";
+        return "the configuration file could not be read";
     case ConfigError::UnknownFormat:
         return "the configuration file extension is neither .yml/.yaml nor .json";
     case ConfigError::MalformedYaml:
@@ -505,9 +505,13 @@ std::expected<ServerConfig, ConfigError> load_config(const std::filesystem::path
 
     std::error_code status_error;
     const std::filesystem::file_status status = std::filesystem::status(path, status_error);
-    if (status_error || !std::filesystem::exists(status)) {
+    if (status.type() == std::filesystem::file_type::not_found) {
         log_config_problem(subject, "no such file");
         return std::unexpected(ConfigError::NotFound);
+    }
+    if (status_error) {
+        log_config_problem(subject, status_error.message());
+        return std::unexpected(ConfigError::Unreadable);
     }
     if (!std::filesystem::is_regular_file(status)) {
         log_config_problem(subject, "not a regular file");

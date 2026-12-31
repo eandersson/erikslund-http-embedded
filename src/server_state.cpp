@@ -172,14 +172,24 @@ ConnectionAdmission& ConnectionAdmission::operator=(ConnectionAdmission&& other)
 void ConnectionAdmission::mark_serving() noexcept {
     if (!has_slot_)
         return;
-    move_phase(slot_->phase, {SlotPhase::Waiting, SlotPhase::Stalled}, SlotPhase::Serving);
+    move_phase(slot_->phase, {SlotPhase::Waiting, SlotPhase::Blocked, SlotPhase::Stalled},
+               SlotPhase::Serving);
 }
 
 void ConnectionAdmission::mark_idle() noexcept {
     if (!has_slot_)
         return;
     slot_->waiting_since.store(steady_now(), std::memory_order_relaxed);
-    move_phase(slot_->phase, {SlotPhase::Serving, SlotPhase::Stalled}, SlotPhase::Waiting);
+    move_phase(slot_->phase, {SlotPhase::Serving, SlotPhase::Blocked, SlotPhase::Stalled},
+               SlotPhase::Waiting);
+}
+
+void ConnectionAdmission::mark_blocked() noexcept {
+    // Only the first blocked write starts the clock, so the longest one can be told apart.
+    if (!has_slot_ || slot_->phase.load(std::memory_order_acquire) != SlotPhase::Serving)
+        return;
+    slot_->waiting_since.store(steady_now(), std::memory_order_relaxed);
+    move_phase(slot_->phase, {SlotPhase::Serving}, SlotPhase::Blocked);
 }
 
 void ConnectionAdmission::mark_stalled() noexcept {
@@ -187,17 +197,19 @@ void ConnectionAdmission::mark_stalled() noexcept {
         return;
     // Only the change of phase restarts the clock; a slot judged stalled again keeps its place.
     const SlotPhase phase = slot_->phase.load(std::memory_order_acquire);
-    if (phase != SlotPhase::Serving && phase != SlotPhase::Closing)
+    if (phase != SlotPhase::Serving && phase != SlotPhase::Blocked && phase != SlotPhase::Closing)
         return;
     slot_->waiting_since.store(steady_now(), std::memory_order_relaxed);
-    move_phase(slot_->phase, {SlotPhase::Serving, SlotPhase::Closing}, SlotPhase::Stalled);
+    move_phase(slot_->phase, {SlotPhase::Serving, SlotPhase::Blocked, SlotPhase::Closing},
+               SlotPhase::Stalled);
 }
 
 void ConnectionAdmission::mark_closing() noexcept {
     if (!has_slot_)
         return;
     slot_->waiting_since.store(steady_now(), std::memory_order_relaxed);
-    move_phase(slot_->phase, {SlotPhase::Waiting, SlotPhase::Serving, SlotPhase::Stalled},
+    move_phase(slot_->phase,
+               {SlotPhase::Waiting, SlotPhase::Serving, SlotPhase::Blocked, SlotPhase::Stalled},
                SlotPhase::Closing);
 }
 
@@ -332,6 +344,34 @@ AdmissionSlots::iterator ServerState::choose_victim(
     return victim;
 }
 
+AdmissionSlots::iterator ServerState::choose_blocked_write(bool newcomer_is_loopback,
+                                                           unsigned held_by_newcomer) noexcept {
+    auto victim = slots_.end();
+    for (auto candidate = slots_.begin(); candidate != slots_.end(); ++candidate) {
+        if (candidate->listener == nullptr || (candidate->loopback && !newcomer_is_loopback) ||
+            candidate->phase.load(std::memory_order_acquire) != SlotPhase::Blocked)
+            continue;
+        const unsigned held = candidate->source->second;
+        if (held <= held_by_newcomer + 1)
+            continue;
+        if (victim == slots_.end() || held > victim->source->second ||
+            (held == victim->source->second &&
+             candidate->waiting_since.load(std::memory_order_relaxed) <
+                 victim->waiting_since.load(std::memory_order_relaxed)))
+            victim = candidate;
+    }
+    return victim;
+}
+
+bool ServerState::evict(AdmissionSlots::iterator victim, SlotPhase phase) noexcept {
+    if (!victim->phase.compare_exchange_strong(phase, SlotPhase::Evicted,
+                                               std::memory_order_acq_rel))
+        return false;
+    give_back_counts(victim);
+    victim->listener->connection_evicted();
+    return true;
+}
+
 bool ServerState::evict_one(bool newcomer_is_loopback,
                             std::optional<SourceCounts::iterator> confined_to) noexcept {
     for (unsigned attempt = 0; attempt < kEvictionAttempts; ++attempt) {
@@ -340,15 +380,21 @@ bool ServerState::evict_one(bool newcomer_is_loopback,
             return false;
 
         // The owner may have moved the slot since it was chosen; evict only what is still eligible.
-        SlotPhase expected = victim->phase.load(std::memory_order_acquire);
-        if (!displaceable(expected) ||
-            !victim->phase.compare_exchange_strong(expected, SlotPhase::Evicted,
-                                                   std::memory_order_acq_rel))
-            continue;
+        const SlotPhase phase = victim->phase.load(std::memory_order_acquire);
+        if (displaceable(phase) && evict(victim, phase))
+            return true;
+    }
+    return false;
+}
 
-        give_back_counts(victim);
-        victim->listener->connection_evicted();
-        return true;
+bool ServerState::evict_blocked_write(bool newcomer_is_loopback,
+                                      unsigned held_by_newcomer) noexcept {
+    for (unsigned attempt = 0; attempt < kEvictionAttempts; ++attempt) {
+        const auto victim = choose_blocked_write(newcomer_is_loopback, held_by_newcomer);
+        if (victim == slots_.end())
+            return false;
+        if (evict(victim, SlotPhase::Blocked))
+            return true;
     }
     return false;
 }
@@ -386,7 +432,11 @@ std::expected<ConnectionAdmission, AdmissionRejection> ServerState::admit(
         if (!evict_one(is_loopback, held_by_source))
             return std::unexpected(AdmissionRejection::SourceLimit);
     } else if (active_connections_ >= capacity_for(peer) && !evict_one(is_loopback)) {
-        return std::unexpected(AdmissionRejection::GlobalLimit);
+        // A few sources that read slowly must not be able to keep every other one out.
+        const unsigned held =
+            held_by_source != source_connections_.end() ? held_by_source->second : 0;
+        if (!evict_blocked_write(is_loopback, held))
+            return std::unexpected(AdmissionRejection::GlobalLimit);
     }
 
     if (!has_slot) {

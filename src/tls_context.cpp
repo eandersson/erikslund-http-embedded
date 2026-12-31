@@ -66,10 +66,16 @@ inline constexpr std::array kCnsaCurves{NID_secp384r1, NID_secp521r1};
 inline constexpr std::array kCnsaSignatureDigests{NID_sha384, NID_sha512, NID_sha3_384,
                                                   NID_sha3_512};
 
+// An issuer left out of the chain shows its key only in the length of its signature. RSA signs in
+// modulus-sized blocks; an ECDSA signature this short comes from a curve of 320 bits or less.
+inline constexpr size_t kMinimumRsaSignatureBytes = kMinimumRsaKeyBits / 8;
+inline constexpr size_t kLongest320BitEcdsaSignatureBytes = 88;
+
 inline constexpr std::string_view kCnsaKeyRule =
     "CNSA 2.0 needs an ML-DSA-87, ECDSA P-384 or P-521, or 3072-bit or larger RSA key";
 inline constexpr std::string_view kCnsaSignatureRule =
-    "CNSA 2.0 needs a signature made with SHA-384 or stronger, or with ML-DSA-87";
+    "CNSA 2.0 needs a signature made with SHA-384 or stronger by an ECDSA P-384 or P-521, or "
+    "3072-bit or larger RSA key, or one made with ML-DSA-87";
 
 inline constexpr size_t kCurveNameBytes = 64;
 
@@ -145,12 +151,22 @@ struct X509InfoStackDeleter {
 };
 using X509InfoStackPtr = std::unique_ptr<STACK_OF(X509_INFO), X509InfoStackDeleter>;
 
-struct X509ObjectStackDeleter {
-    void operator()(STACK_OF(X509_OBJECT)* objects) const noexcept {
-        sk_X509_OBJECT_pop_free(objects, X509_OBJECT_free);
+struct Asn1IntegerDeleter {
+    void operator()(ASN1_INTEGER* number) const noexcept { ASN1_INTEGER_free(number); }
+};
+using Asn1IntegerPtr = std::unique_ptr<ASN1_INTEGER, Asn1IntegerDeleter>;
+
+struct AuthorityKeyIdDeleter {
+    void operator()(AUTHORITY_KEYID* identifier) const noexcept {
+        AUTHORITY_KEYID_free(identifier);
     }
 };
-using X509ObjectStackPtr = std::unique_ptr<STACK_OF(X509_OBJECT), X509ObjectStackDeleter>;
+using AuthorityKeyIdPtr = std::unique_ptr<AUTHORITY_KEYID, AuthorityKeyIdDeleter>;
+
+struct X509StoreContextDeleter {
+    void operator()(X509_STORE_CTX* context) const noexcept { X509_STORE_CTX_free(context); }
+};
+using X509StoreContextPtr = std::unique_ptr<X509_STORE_CTX, X509StoreContextDeleter>;
 
 // Compare with now through the one time API that OpenSSL 3.5 and 4.x both keep undeprecated.
 // Answers 1 when the time is later, 0 when equal, -1 when earlier, -2 when unreadable.
@@ -411,54 +427,52 @@ void apply_session_id_context(SSL_CTX* context, bool verifies_client_certificate
     return true;
 }
 
-// When OpenSSL stops accepting this issuer's CRLs: the latest nextUpdate among the ones its key
-// signed, since a superseded CRL lapsing leaves the current one in force. Null when none bounds it.
-[[nodiscard]] bool latest_crl_lapse(const ASN1_TIME*& latest, const STACK_OF(X509_OBJECT)* objects,
-                                    const X509_NAME* issuer_name, EVP_PKEY* issuer_key) noexcept {
-    latest = nullptr;
-    for (int index = 0; index < sk_X509_OBJECT_num(objects); ++index) {
-        X509_CRL* const crl = X509_OBJECT_get0_X509_CRL(sk_X509_OBJECT_value(objects, index));
-        if (crl == nullptr || X509_NAME_cmp(X509_CRL_get_issuer(crl), issuer_name) != 0 ||
-            X509_CRL_verify(crl, issuer_key) != 1)
-            continue;
-        const ASN1_TIME* const next_update = X509_CRL_get0_nextUpdate(crl);
-        // A CRL without nextUpdate never lapses, so nothing bounds this issuer.
-        if (next_update == nullptr) {
-            latest = nullptr;
-            return true;
-        }
-        if (ASN1_TIME_check(next_update) != 1)
-            return false;
-        if (latest == nullptr || ASN1_TIME_compare(next_update, latest) > 0)
-            latest = next_update;
-    }
-    return true;
+// Where a connection keeps the CRL that lapses first among those its client was checked against.
+[[nodiscard]] int first_crl_to_lapse_index() noexcept {
+    static const int index =
+        CRYPTO_get_ex_new_index(CRYPTO_EX_INDEX_SSL, 0, nullptr, nullptr, nullptr, nullptr);
+    return index;
 }
 
-// Fold in, for each certificate of the chain, when its issuer's CRLs lapse; false when unreadable.
-[[nodiscard]] bool include_crl_expiry(const ASN1_TIME*& expiry, const STACK_OF(X509_OBJECT)* objects,
-                                      const STACK_OF(X509)* chain) noexcept {
-    const int length = sk_X509_num(chain);
-    for (int index = 0; index < length; ++index) {
-        X509* const subject = sk_X509_value(chain, index);
-        // The issuer is the next certificate up, or the certificate itself at a self-signed root.
-        X509* const issuer = index + 1 < length ? sk_X509_value(chain, index + 1) : subject;
-        EVP_PKEY* const issuer_key = X509_get0_pubkey(issuer);
-        if (issuer_key == nullptr)
-            continue;
-        const ASN1_TIME* lapse = nullptr;
-        if (!latest_crl_lapse(lapse, objects, X509_get_issuer_name(subject), issuer_key))
-            return false;
-        if (lapse != nullptr && !include_expiry(expiry, lapse))
-            return false;
-    }
-    // A CRL some other key signed fails X509_CRL_verify and leaves its error behind.
-    ERR_clear_error();
-    return true;
+// OpenSSL's own check of a CRL. Only a context whose store has no hook gives it away. Null when
+// OpenSSL is out of memory.
+[[nodiscard]] X509_STORE_CTX_check_crl_fn default_crl_check() noexcept {
+    static const X509_STORE_CTX_check_crl_fn check = []() noexcept -> X509_STORE_CTX_check_crl_fn {
+        const X509StoreContextPtr context(X509_STORE_CTX_new());
+        if (!context || X509_STORE_CTX_init(context.get(), nullptr, nullptr, nullptr) != 1)
+            return nullptr;
+        return X509_STORE_CTX_get_check_crl(context.get());
+    }();
+    return check;
 }
 
-// The earliest notAfter in the verified chain, or lapse of the CRLs covering it; null when one is
-// unreadable. Copied, because the CRL it may come from belongs to the store snapshot.
+// Runs for each CRL OpenSSL picks to cover a certificate. Only those bound the connection: another
+// CRL from the same CA may be for other certificates, so its nextUpdate says nothing here.
+int check_crl_and_note_lapse(X509_STORE_CTX* store, X509_CRL* crl) noexcept {
+    if (default_crl_check()(store, crl) != 1)
+        return 0;
+    const ASN1_TIME* const next_update = X509_CRL_get0_nextUpdate(crl);
+    // A CRL without nextUpdate never lapses.
+    if (next_update == nullptr)
+        return 1;
+
+    auto* const ssl = static_cast<SSL*>(
+        X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
+    const auto* const first =
+        ssl == nullptr ? nullptr
+                       : static_cast<const X509_CRL*>(
+                             SSL_get_ex_data(ssl, first_crl_to_lapse_index()));
+    if (first != nullptr && ASN1_TIME_compare(next_update, X509_CRL_get0_nextUpdate(first)) >= 0)
+        return 1;
+    // The connection's SSL_CTX owns the store and so the CRL, which makes a plain pointer enough.
+    if (ssl != nullptr && SSL_set_ex_data(ssl, first_crl_to_lapse_index(), crl) == 1)
+        return 1;
+    X509_STORE_CTX_set_error(store, X509_V_ERR_UNSPECIFIED);
+    return 0;
+}
+
+// The earliest notAfter in the verified chain, or nextUpdate of the CRLs it was checked against;
+// null when one is unreadable.
 [[nodiscard]] Asn1TimePtr verified_client_deadline(SSL* ssl) noexcept {
     const STACK_OF(X509)* const chain = SSL_get0_verified_chain(ssl);
     if (sk_X509_num(chain) <= 0 || SSL_get_verify_result(ssl) != X509_V_OK)
@@ -468,12 +482,9 @@ void apply_session_id_context(SSL_CTX* context, bool verifies_client_certificate
         if (!include_expiry(expiry, X509_get0_notAfter(sk_X509_value(chain, index))))
             return nullptr;
 
-    X509_STORE* const store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
-    if (store == nullptr)
-        return nullptr;
-    // The copy takes the store lock itself, so NEVER hold it here.
-    const X509ObjectStackPtr objects(X509_STORE_get1_objects(store));
-    if (!objects || !include_crl_expiry(expiry, objects.get(), chain))
+    const auto* const crl =
+        static_cast<const X509_CRL*>(SSL_get_ex_data(ssl, first_crl_to_lapse_index()));
+    if (crl != nullptr && !include_expiry(expiry, X509_CRL_get0_nextUpdate(crl)))
         return nullptr;
     return Asn1TimePtr(ASN1_TIME_dup(expiry));
 }
@@ -601,10 +612,34 @@ void refuse_crl_in_ca_bundle(const STACK_OF(X509_INFO)* bundle, const std::strin
     return false;
 }
 
+// Verifies the signature: matching names alone also describe a certificate another key signed.
+[[nodiscard]] bool is_self_signed(X509* certificate) noexcept {
+    constexpr int kVerifySignature = 1;
+    ERR_set_mark();
+    const bool self_signed = X509_self_signed(certificate, kVerifySignature) == 1;
+    ERR_pop_to_mark();
+    return self_signed;
+}
+
+[[nodiscard]] bool issuer_key_meets_cnsa(const X509* certificate, int algorithm) noexcept {
+    const ASN1_BIT_STRING* signature = nullptr;
+    X509_get0_signature(&signature, nullptr, certificate);
+    if (signature == nullptr)
+        return false;
+#if OPENSSL_VERSION_PREREQ(4, 1)
+    const size_t length = ASN1_STRING_get_length(signature);
+#else
+    const auto length = static_cast<size_t>(ASN1_STRING_length(signature));
+#endif
+    if (algorithm == NID_rsaEncryption || algorithm == NID_rsassaPss)
+        return length >= kMinimumRsaSignatureBytes;
+    return algorithm == NID_X9_62_id_ecPublicKey && length > kLongest320BitEcdsaSignatureBytes;
+}
+
 [[nodiscard]] bool signature_meets_cnsa(X509* certificate) noexcept {
     // Exempt a self-signed certificate's own signature, as OpenSSL does: trust in it comes from
     // the configuration that names it, never from that signature.
-    if ((X509_get_extension_flags(certificate) & EXFLAG_SS) != 0)
+    if (is_self_signed(certificate))
         return true;
     int digest = NID_undef;
     int algorithm = NID_undef;
@@ -612,7 +647,8 @@ void refuse_crl_in_ca_bundle(const STACK_OF(X509_INFO)* bundle, const std::strin
         return false;
     if (digest == NID_undef)
         return algorithm == NID_ML_DSA_87;
-    return std::ranges::contains(kCnsaSignatureDigests, digest);
+    return std::ranges::contains(kCnsaSignatureDigests, digest) &&
+           issuer_key_meets_cnsa(certificate, algorithm);
 }
 
 [[nodiscard]] std::string describe_key(const EVP_PKEY* key) {
@@ -640,7 +676,10 @@ void refuse_crl_in_ca_bundle(const STACK_OF(X509_INFO)* bundle, const std::strin
     if (X509_get_signature_info(certificate, &digest, &algorithm, nullptr, nullptr) != 1)
         return "a signature algorithm OpenSSL cannot identify";
     const char* const name = digest != NID_undef ? OBJ_nid2sn(digest) : OBJ_nid2ln(algorithm);
-    return std::format("a signature made with {}", name != nullptr ? name : "an unknown algorithm");
+    const bool weak_issuer = std::ranges::contains(kCnsaSignatureDigests, digest);
+    return std::format("a signature made with {}{}",
+                       name != nullptr ? name : "an unknown algorithm",
+                       weak_issuer ? " by an issuer key that is too weak" : "");
 }
 
 // Names the certificate and what falls short, so an operator knows which one to reissue.
@@ -666,15 +705,16 @@ void refuse_server_chain_below_cnsa(SSL_CTX* context, const TlsOptions& options)
     X509* const leaf = SSL_CTX_get0_certificate(context);
     if (leaf == nullptr)
         throw ServerError(std::format("TLS: {} left no certificate to serve.", source));
-    refuse_certificate_below_cnsa(leaf, source);
 
     // SSL_CTX_get0_chain_certs, spelled out so the cast to void* is explicit.
     STACK_OF(X509)* chain = nullptr;
     if (SSL_CTX_ctrl(context, SSL_CTRL_GET_CHAIN_CERTS, 0, static_cast<void*>(&chain)) != 1)
         throw ServerError(std::format("TLS: cannot read back the chain loaded from {}: {}", source,
                                       drain_openssl_errors()));
-    for (int index = 0; index < sk_X509_num(chain); ++index)
+    // Issuers first: a weak one also spoils the signature below it, and is the one to replace.
+    for (int index = sk_X509_num(chain) - 1; index >= 0; --index)
         refuse_certificate_below_cnsa(sk_X509_value(chain, index), source);
+    refuse_certificate_below_cnsa(leaf, source);
 }
 
 void refuse_client_authorities_below_cnsa(const STACK_OF(X509_INFO)* bundle,
@@ -794,6 +834,85 @@ void refuse_ca_without_crl(const STACK_OF(X509_INFO)* bundle, const STACK_OF(X50
     }
 }
 
+[[nodiscard]] bool same_extension(const X509_CRL* left, const X509_CRL* right, int nid) noexcept {
+    const auto value_of = [nid](const X509_CRL* crl) -> const ASN1_OCTET_STRING* {
+        constexpr int kFromTheStart = -1;
+        const int position = X509_CRL_get_ext_by_NID(crl, nid, kFromTheStart);
+        return position < 0 ? nullptr : X509_EXTENSION_get_data(X509_CRL_get_ext(crl, position));
+    };
+    const ASN1_OCTET_STRING* const left_value = value_of(left);
+    const ASN1_OCTET_STRING* const right_value = value_of(right);
+    if (left_value == nullptr || right_value == nullptr)
+        return left_value == right_value;
+    return ASN1_OCTET_STRING_cmp(left_value, right_value) == 0;
+}
+
+// False only when both CRLs name their signing key and the names differ. The rest of the extension
+// may change between two CRLs of one key.
+[[nodiscard]] bool same_key_identifier(const X509_CRL* left, const X509_CRL* right) noexcept {
+    const auto identifier_of = [](const X509_CRL* crl) {
+        return AuthorityKeyIdPtr(static_cast<AUTHORITY_KEYID*>(
+            X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier, nullptr, nullptr)));
+    };
+    const AuthorityKeyIdPtr left_id = identifier_of(left);
+    const AuthorityKeyIdPtr right_id = identifier_of(right);
+    if (!left_id || !right_id || left_id->keyid == nullptr || right_id->keyid == nullptr)
+        return true;
+    return ASN1_OCTET_STRING_cmp(left_id->keyid, right_id->keyid) == 0;
+}
+
+// Two CRLs may carry the same lastUpdate, which counts whole seconds; the CRL number orders those.
+[[nodiscard]] bool is_newer(const X509_CRL* crl, const X509_CRL* other) noexcept {
+    const int later =
+        ASN1_TIME_compare(X509_CRL_get0_lastUpdate(crl), X509_CRL_get0_lastUpdate(other));
+    if (later != 0)
+        return later > 0;
+    const auto number_of = [](const X509_CRL* list) {
+        return Asn1IntegerPtr(static_cast<ASN1_INTEGER*>(
+            X509_CRL_get_ext_d2i(list, NID_crl_number, nullptr, nullptr)));
+    };
+    const Asn1IntegerPtr number = number_of(crl);
+    const Asn1IntegerPtr other_number = number_of(other);
+    return number && other_number && ASN1_INTEGER_cmp(number.get(), other_number.get()) > 0;
+}
+
+// Both CRLs name the same issuer. One that client_ca_file does not list offers no key to ask, so
+// its CRLs are told apart by their key identifier.
+[[nodiscard]] bool signed_by_one_key(X509_CRL* left, X509_CRL* right,
+                                     const STACK_OF(X509_INFO)* ca_bundle) noexcept {
+    bool issuer_is_listed = false;
+    bool one_key = false;
+    for (int index = 0; index < sk_X509_INFO_num(ca_bundle) && !one_key; ++index) {
+        X509* const authority = sk_X509_INFO_value(ca_bundle, index)->x509;
+        if (authority == nullptr || X509_NAME_cmp(X509_get_subject_name(authority),
+                                                  X509_CRL_get_issuer(left)) != 0)
+            continue;
+        issuer_is_listed = true;
+        EVP_PKEY* const key = X509_get0_pubkey(authority);
+        one_key = X509_CRL_verify(left, key) == 1 && X509_CRL_verify(right, key) == 1;
+    }
+    if (!issuer_is_listed)
+        one_key = same_key_identifier(left, right);
+    ERR_clear_error();
+    return one_key;
+}
+
+// True when the file holds a newer CRL for the same certificates. Loading the older one too would
+// make it count again once the newer lapses, and forget what was revoked in between.
+[[nodiscard]] bool is_superseded(X509_CRL* crl, const STACK_OF(X509_INFO)* objects,
+                                 const STACK_OF(X509_INFO)* ca_bundle) noexcept {
+    for (int index = 0; index < sk_X509_INFO_num(objects); ++index) {
+        X509_CRL* const other = sk_X509_INFO_value(objects, index)->crl;
+        if (other != nullptr &&
+            X509_NAME_cmp(X509_CRL_get_issuer(other), X509_CRL_get_issuer(crl)) == 0 &&
+            is_newer(other, crl) &&
+            same_extension(crl, other, NID_issuing_distribution_point) &&
+            same_extension(crl, other, NID_delta_crl) && signed_by_one_key(crl, other, ca_bundle))
+            return true;
+    }
+    return false;
+}
+
 void check_clients_against_crls(SSL_CTX* context, const std::string& path,
                                 const STACK_OF(X509_INFO)* ca_bundle) {
     const X509InfoStackPtr objects = read_pem_objects(path, "client CRL file");
@@ -807,6 +926,8 @@ void check_clients_against_crls(SSL_CTX* context, const std::string& path,
         refuse_stale_crl(crl, path);
         refuse_crl_not_yet_valid(crl, path);
         refuse_crl_its_issuer_cannot_vouch_for(crl, ca_bundle, path);
+        if (is_superseded(crl, objects.get(), ca_bundle))
+            continue;
         if (X509_STORE_add_crl(store, crl) != 1)
             throw ServerError(std::format("TLS: cannot use a CRL from client_crl_file \"{}\": {}",
                                           path, drain_openssl_errors()));
@@ -816,6 +937,11 @@ void check_clients_against_crls(SSL_CTX* context, const std::string& path,
         throw ServerError(std::format("TLS: client_crl_file \"{}\" holds no CRL.", path));
     refuse_ca_without_crl(ca_bundle, objects.get(), path);
 
+    // Resolve both here, where a failure stops the start instead of a handshake.
+    if (default_crl_check() == nullptr || first_crl_to_lapse_index() < 0)
+        throw ServerError(std::format("TLS: cannot prepare CRL checking: {}",
+                                      drain_openssl_errors()));
+    X509_STORE_set_check_crl(store, &check_crl_and_note_lapse);
     if (X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1)
         throw ServerError(std::format("TLS: cannot enable CRL checking: {}",
                                       drain_openssl_errors()));

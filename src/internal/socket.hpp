@@ -103,6 +103,10 @@ struct AcceptResult {
 
 [[nodiscard]] bool reuse_port_supported() noexcept;
 
+// Caps what a peer can leave unread in the kernel, which would otherwise grow to tcp_rmem's
+// maximum. The kernel doubles it for its own overhead, so a connection holds up to 256 KiB.
+inline constexpr int kReceiveBufferBytes = 131'072;
+
 // Binds dual-stack for "::". Failures throw ServerError.
 [[nodiscard]] UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int backlog,
                                          bool reuse_port);

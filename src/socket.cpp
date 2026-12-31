@@ -367,6 +367,13 @@ UniqueFd bind_tcp_listener(std::string_view bind_address, uint16_t port, int bac
                            bool reuse_port) {
     UniqueFd listener = open_bound_tcp_socket(bind_address, port, reuse_port);
 
+    // Accepted sockets inherit this, and only a value set before listen() shapes their window.
+    const int receive_buffer_bytes = kReceiveBufferBytes;
+    if (::setsockopt(listener.get(), SOL_SOCKET, SO_RCVBUF, &receive_buffer_bytes,
+                     sizeof(receive_buffer_bytes)) != 0)
+        throw ServerError(std::format("SO_RCVBUF on {}:{} failed: {}", bind_address, port,
+                                      errno_text(errno)));
+
     if (::listen(listener.get(), backlog) != 0)
         throw ServerError(
             std::format("listen on {}:{} failed: {}", bind_address, port, errno_text(errno)));

@@ -81,6 +81,9 @@ public:
 
     // Returns a stable reference. Duplicate names and labels reuse the existing metric. Missing
     // counter suffixes are normalized to _total.
+    //
+    // Only the server's own request_duration_seconds_count, without labels, is exported as
+    // spelled, because queries pair it with the _sum.
     [[nodiscard]] Counter& counter(std::string_view name, std::string help, Labels labels = {});
 
     [[nodiscard]] Gauge& gauge(std::string_view name, std::string help, Labels labels = {});
@@ -94,7 +97,7 @@ public:
     // producer takes.
     //
     // A producer may register or replace metrics, itself included, but must never scrape this
-    // registry.
+    // registry. An empty one throws ServerError.
     void gauge_fn(std::string_view name, std::string help, std::function<double()> producer,
                   Labels labels = {});
 

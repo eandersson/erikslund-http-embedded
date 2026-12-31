@@ -932,6 +932,17 @@ TEST_CASE("a directory in place of a file is reported as unreadable rather than 
     CHECK(loaded.error() == ConfigError::Unreadable);
 }
 
+TEST_CASE("a path that cannot be examined is reported as unreadable rather than not found") {
+    // Permission errors need another user; a link to itself fails the same lookup for any user.
+    const TemporaryDirectory directory;
+    const std::filesystem::path looped = directory.path() / "looped.yml";
+    std::filesystem::create_symlink(looped, looped);
+
+    const auto loaded = load_config(looped);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == ConfigError::Unreadable);
+}
+
 TEST_CASE("the reader is chosen by extension and an unknown one is refused rather than sniffed") {
     const TemporaryDirectory directory;
     const auto loaded = load_config(directory.write("http.conf", kEquivalentYaml));

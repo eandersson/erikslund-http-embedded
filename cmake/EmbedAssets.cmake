@@ -232,6 +232,14 @@ function(erikslund_http_embed_assets)
                 set(url_path "${url_prefix}/${uncompressed}")
             endif()
         endif()
+        # Everything a browser sends as it is. It percent-encodes the rest, and the request parser
+        # refuses a path with an escape in it.
+        if(url_path MATCHES "[^][A-Za-z0-9!$&'()*+,./:;=@_~-]")
+            message(FATAL_ERROR
+                    "erikslund_http_embed_assets: no browser can load '${url_path}'. It would "
+                    "percent-encode a space, a non-ASCII letter or a reserved character in that "
+                    "path, and the server refuses escaped paths. Rename the file.")
+        endif()
         list(APPEND manifest_entries "${url_path}\t${content_encoding}\t${relative_path}")
         list(APPEND absolute_paths "${asset_directory}/${relative_path}")
     endforeach()

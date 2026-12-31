@@ -85,6 +85,12 @@ constexpr long kBeyondSteadyClockLifetimeSeconds = 250'000'000'000;
 constexpr long kX509Version3 = 2;
 constexpr long kCrlVersion2 = 1;
 
+// What a CRL says it covers; one without this extension covers every certificate of its CA.
+constexpr const char* kClientsOnly = "critical,onlyuser:TRUE";
+constexpr const char* kAuthoritiesOnly = "critical,onlyCA:TRUE";
+constexpr const char* kOtherDistributionPoint =
+    "critical,fullname:URI:http://crl.example.test/other.crl";
+
 constexpr const char* kCrlSigningAuthorityKeyUsage = "critical,keyCertSign,cRLSign";
 constexpr const char* kAuthorityWithoutCrlSignKeyUsage = "critical,keyCertSign";
 
@@ -324,15 +330,53 @@ enum class CertificateRole : uint8_t {
     return issue_certificate(common_name, CertificateRole::Client, &issuer, lifetime_seconds);
 }
 
-[[nodiscard]] std::string issue_crl(const Credentials& issuer,
-                                    std::span<const Credentials* const> revoked,
-                                    long next_update_offset_seconds = kYearInSeconds,
-                                    long this_update_offset_seconds = kAlreadyValidOffsetSeconds) {
+// Names the signing key in a CRL, as a CA may start to do between two of its lists.
+[[nodiscard]] bool add_key_identifier(X509_CRL* crl, X509* issuer) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned length = 0;
+    const std::unique_ptr<AUTHORITY_KEYID, decltype(&AUTHORITY_KEYID_free)> identifier(
+        AUTHORITY_KEYID_new(), AUTHORITY_KEYID_free);
+    if (!identifier || X509_pubkey_digest(issuer, EVP_sha256(), digest.data(), &length) != 1)
+        return false;
+    identifier->keyid = ASN1_OCTET_STRING_new();
+    return identifier->keyid != nullptr &&
+           ASN1_OCTET_STRING_set(identifier->keyid, digest.data(), static_cast<int>(length)) == 1 &&
+           X509_CRL_add1_ext_i2d(crl, NID_authority_key_identifier, identifier.get(), 0, 0) == 1;
+}
+
+[[nodiscard]] bool limit_scope(X509_CRL* crl, const char* scope) {
+    X509V3_CTX context{};
+    X509V3_set_ctx_nodb(&context);
+    X509V3_set_ctx(&context, nullptr, nullptr, nullptr, crl, 0);
+    const X509ExtensionPtr extension(
+        X509V3_EXT_conf_nid(nullptr, &context, NID_issuing_distribution_point, scope));
+    return extension && X509_CRL_add_ext(crl, extension.get(), -1) == 1;
+}
+
+[[nodiscard]] bool number_crl(X509_CRL* crl, long number) {
+    const Asn1IntegerPtr value(ASN1_INTEGER_new());
+    return value && ASN1_INTEGER_set(value.get(), number) == 1 &&
+           X509_CRL_add1_ext_i2d(crl, NID_crl_number, value.get(), 0, 0) == 1;
+}
+
+// What a CRL states besides its dates and entries. Each default leaves the extension out.
+struct CrlExtensions {
+    bool names_its_key = false;
+    const char* scope = nullptr;
+    long number = 0;
+};
+
+// The offsets count from `now`, so CRLs issued with the same one can share a lastUpdate exactly.
+[[nodiscard]] std::string issue_crl_at(std::time_t now, const Credentials& issuer,
+                                       std::span<const Credentials* const> revoked,
+                                       long next_update_offset_seconds,
+                                       long this_update_offset_seconds,
+                                       const CrlExtensions& extensions) {
     const X509Ptr issuer_certificate = read_certificate(issuer.certificate_pem);
     const EvpPkeyPtr issuer_key = read_private_key(issuer.private_key_pem);
     const X509CrlPtr crl(X509_CRL_new());
-    const Asn1TimePtr this_update(X509_gmtime_adj(nullptr, this_update_offset_seconds));
-    const Asn1TimePtr next_update(X509_gmtime_adj(nullptr, next_update_offset_seconds));
+    const Asn1TimePtr this_update(X509_time_adj(nullptr, this_update_offset_seconds, &now));
+    const Asn1TimePtr next_update(X509_time_adj(nullptr, next_update_offset_seconds, &now));
     if (!issuer_certificate || !issuer_key || !crl || !this_update || !next_update)
         return {};
 
@@ -353,6 +397,12 @@ enum class CertificateRole : uint8_t {
         static_cast<void>(entry.release());
     }
 
+    if (extensions.names_its_key && !add_key_identifier(crl.get(), issuer_certificate.get()))
+        return {};
+    if (extensions.scope != nullptr && !limit_scope(crl.get(), extensions.scope))
+        return {};
+    if (extensions.number != 0 && !number_crl(crl.get(), extensions.number))
+        return {};
     if (X509_CRL_sort(crl.get()) != 1 ||
         X509_CRL_sign(crl.get(), issuer_key.get(), EVP_sha384()) == 0)
         return {};
@@ -362,6 +412,34 @@ enum class CertificateRole : uint8_t {
         return {};
     ERR_clear_error();
     return read_bio(output.get());
+}
+
+[[nodiscard]] std::string issue_crl(const Credentials& issuer,
+                                    std::span<const Credentials* const> revoked,
+                                    long next_update_offset_seconds = kYearInSeconds,
+                                    long this_update_offset_seconds = kAlreadyValidOffsetSeconds,
+                                    const CrlExtensions& extensions = {}) {
+    return issue_crl_at(std::time(nullptr), issuer, revoked, next_update_offset_seconds,
+                        this_update_offset_seconds, extensions);
+}
+
+[[nodiscard]] bool share_their_last_update(std::string_view crl_pem, std::string_view other_pem) {
+    const auto read_crl = [](std::string_view pem) {
+        const BioPtr source(BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())));
+        return X509CrlPtr(source ? PEM_read_bio_X509_CRL(source.get(), nullptr, nullptr, nullptr)
+                                 : nullptr);
+    };
+    const X509CrlPtr crl = read_crl(crl_pem);
+    const X509CrlPtr other = read_crl(other_pem);
+    return crl && other &&
+           ASN1_TIME_compare(X509_CRL_get0_lastUpdate(crl.get()),
+                             X509_CRL_get0_lastUpdate(other.get())) == 0;
+}
+
+[[nodiscard]] std::string issue_scoped_crl(const Credentials& issuer, const char* scope,
+                                           long next_update_offset_seconds) {
+    return issue_crl(issuer, {}, next_update_offset_seconds, kAlreadyValidOffsetSeconds,
+                     CrlExtensions{.scope = scope});
 }
 
 [[nodiscard]] std::string issue_empty_crl(const Credentials& issuer) {
@@ -1126,6 +1204,93 @@ TEST_CASE("refuses_a_revoked_client_certificate_and_keeps_serving_the_others") {
     CHECK(admitted.identity == kOtherClientIdentity);
 }
 
+TEST_CASE("an_older_crl_that_lapses_later_cannot_bring_a_revoked_client_back") {
+    const Credentials root = issue_root();
+    const Credentials revoked = issue_client(kClientCommonName, root);
+    REQUIRE(root.valid());
+    REQUIRE(revoked.valid());
+
+    const std::array<const Credentials*, 1> revocations{&revoked};
+    const std::string older = issue_crl(root, {}, kYearInSeconds, 2 * kAlreadyValidOffsetSeconds);
+    const std::string newer = issue_crl(root, revocations, kShortLifetimeSeconds);
+    std::string crls = older + newer;
+    SUBCASE("with the newer list last in the file") {}
+    SUBCASE("with the newer list first in the file") { crls = newer + older; }
+
+    const PemFile bundle("root", root.certificate_pem);
+    const PemFile revocation_lists("crls", crls);
+    const ClientFiles revoked_files(revoked);
+    REQUIRE(bundle.valid());
+    REQUIRE(revocation_lists.valid());
+    const auto fixture = started_identity_server(revocation_listener(bundle, revocation_lists));
+    CHECK_FALSE(attempt_identity(fixture->port(), revoked_files.tls_options()).served);
+
+    wait_until_lapsed(newer);
+
+    CHECK_MESSAGE(!attempt_identity(fixture->port(), revoked_files.tls_options()).served,
+                  "the older list took over once the newer one lapsed, and it names no one");
+}
+
+TEST_CASE("the_crl_number_decides_between_two_crls_issued_in_the_same_second") {
+    const Credentials root = issue_root();
+    const Credentials revoked = issue_client(kClientCommonName, root);
+    REQUIRE(root.valid());
+    REQUIRE(revoked.valid());
+
+    const std::time_t now = std::time(nullptr);
+    const std::array<const Credentials*, 1> revocations{&revoked};
+    const std::string earlier = issue_crl_at(now, root, {}, kYearInSeconds,
+                                             kAlreadyValidOffsetSeconds, {.number = 9});
+    const std::string later = issue_crl_at(now, root, revocations, kYearInSeconds,
+                                           kAlreadyValidOffsetSeconds, {.number = 10});
+    REQUIRE_MESSAGE(share_their_last_update(earlier, later),
+                    "with different times the number would decide nothing");
+
+    std::string both = earlier + later;
+    SUBCASE("the later one comes last in the file") {}
+    SUBCASE("the later one comes first in the file") { both = later + earlier; }
+    const PemFile bundle("root", root.certificate_pem);
+    const PemFile crls("crls", both);
+    const ClientFiles files(revoked);
+    REQUIRE(bundle.valid());
+    REQUIRE(crls.valid());
+    REQUIRE(files.valid());
+    const auto fixture = started_identity_server(revocation_listener(bundle, crls));
+
+    CHECK_FALSE(attempt_identity(fixture->port(), files.tls_options()).served);
+}
+
+TEST_CASE("an_older_crl_that_names_no_key_cannot_bring_a_client_of_an_unlisted_ca_back") {
+    const Credentials root = issue_root();
+    const Credentials intermediate =
+        issue_certificate(kIntermediateCommonName, CertificateRole::Authority, &root);
+    const Credentials revoked = issue_client(kClientCommonName, intermediate);
+    REQUIRE(root.valid());
+    REQUIRE(intermediate.valid());
+    REQUIRE(revoked.valid());
+
+    const std::array<const Credentials*, 1> revocations{&revoked};
+    const std::string older =
+        issue_crl(intermediate, {}, kYearInSeconds, 2 * kAlreadyValidOffsetSeconds);
+    const std::string newer = issue_crl(intermediate, revocations, kShortLifetimeSeconds,
+                                        kAlreadyValidOffsetSeconds,
+                                        CrlExtensions{.names_its_key = true});
+    REQUIRE_FALSE(older.empty());
+    REQUIRE_FALSE(newer.empty());
+
+    const PemFile bundle("root", root.certificate_pem);
+    const PemFile revocation_lists("crls", issue_empty_crl(root) + older + newer);
+    const ClientFiles revoked_files(revoked, intermediate.certificate_pem);
+    REQUIRE(bundle.valid());
+    REQUIRE(revocation_lists.valid());
+    const auto fixture = started_identity_server(revocation_listener(bundle, revocation_lists));
+    CHECK_FALSE(attempt_identity(fixture->port(), revoked_files.tls_options()).served);
+
+    wait_until_lapsed(newer);
+
+    CHECK_FALSE(attempt_identity(fixture->port(), revoked_files.tls_options()).served);
+}
+
 TEST_CASE("a_listener_with_optional_certificates_still_refuses_one_the_crl_revokes") {
     const Credentials root = issue_root();
     const Credentials revoked = issue_client(kClientCommonName, root);
@@ -1854,6 +2019,79 @@ TEST_CASE("an open connection ends when its chain or a crl covering it expires, 
     CHECK_FALSE(attempt_identity(fixture->port(), files.tls_options()).served);
 }
 
+TEST_CASE("a connection ends when the crl covering its client lapses, although its ca has a longer "
+          "lived one for other certificates") {
+    const Credentials root = issue_root();
+    const Credentials client = issue_client(kClientCommonName, root);
+    REQUIRE(root.valid());
+    REQUIRE(client.valid());
+
+    const std::string for_clients = issue_scoped_crl(root, kClientsOnly, kShortLifetimeSeconds);
+    const std::string for_authorities = issue_scoped_crl(root, kAuthoritiesOnly, kYearInSeconds);
+    REQUIRE_FALSE(for_clients.empty());
+    REQUIRE_FALSE(for_authorities.empty());
+    const PemFile bundle("root", root.certificate_pem);
+    const ClientFiles files(client);
+    REQUIRE(bundle.valid());
+    REQUIRE(files.valid());
+    std::string both = for_clients + for_authorities;
+    SUBCASE("the covering crl comes first in the file") {}
+    SUBCASE("the covering crl comes last in the file") { both = for_authorities + for_clients; }
+    const PemFile crls("crls", both);
+    REQUIRE(crls.valid());
+
+    const auto fixture = started_identity_server(revocation_listener(bundle, crls));
+    const Attempt first = attempt_identity(fixture->port(), files.tls_options());
+    REQUIRE(first.served);
+    REQUIRE(first.session != nullptr);
+    TestClient full;
+    REQUIRE(open_answered_connection(full, fixture->port(), files.tls_options(), kClientIdentity));
+    TestClient resumed;
+    REQUIRE(open_answered_connection(resumed, fixture->port(),
+                                     resuming(files.tls_options(), first.session),
+                                     kClientIdentity));
+    REQUIRE(resumed.tls_session_was_resumed());
+
+    wait_until_lapsed(for_clients);
+
+    const auto ended_by = std::chrono::steady_clock::now() + kRetirementBound;
+    CHECK_MESSAGE(full.wait_for_close(time_left_until(ended_by)),
+                  "a fully verified connection outlived the only CRL that covers its client");
+    CHECK_MESSAGE(resumed.wait_for_close(time_left_until(ended_by)),
+                  "a resumed connection outlived the only CRL that covers its client");
+    const Attempt late =
+        attempt_identity(fixture->port(), resuming(files.tls_options(), first.session));
+    CHECK_FALSE(late.resumed);
+    CHECK_FALSE(late.served);
+}
+
+TEST_CASE("a crl that covers none of a client's chain ends no connection when it lapses") {
+    const Credentials root = issue_root();
+    const Credentials client = issue_client(kClientCommonName, root);
+    REQUIRE(root.valid());
+    REQUIRE(client.valid());
+
+    const std::string for_others =
+        issue_scoped_crl(root, kOtherDistributionPoint, kShortLifetimeSeconds);
+    REQUIRE_FALSE(for_others.empty());
+    const PemFile bundle("root", root.certificate_pem);
+    const PemFile crls("crls", for_others + issue_empty_crl(root));
+    const ClientFiles files(client);
+    REQUIRE(bundle.valid());
+    REQUIRE(crls.valid());
+    REQUIRE(files.valid());
+
+    const auto fixture = started_identity_server(revocation_listener(bundle, crls));
+    TestClient kept;
+    REQUIRE(open_answered_connection(kept, fixture->port(), files.tls_options(), kClientIdentity));
+
+    wait_until_lapsed(for_others);
+
+    CHECK_MESSAGE(!kept.wait_for_close(kRetirementBound),
+                  "a connection ended over a CRL that never covered its client");
+    CHECK(attempt_identity(fixture->port(), files.tls_options()).served);
+}
+
 TEST_CASE("a client chain valid beyond the steady clock's range keeps its connection open") {
     const Credentials root = issue_certificate(kRootCommonName, CertificateRole::Authority,
                                                nullptr, kBeyondSteadyClockLifetimeSeconds);
@@ -1929,7 +2167,8 @@ TEST_CASE("a superseded crl lapsing ends no connection while a current crl from 
     REQUIRE(client.valid());
 
     const PemFile bundle("root", root.certificate_pem);
-    const std::string superseded = issue_crl(root, {}, kShortLifetimeSeconds);
+    const std::string superseded =
+        issue_crl(root, {}, kShortLifetimeSeconds, 2 * kAlreadyValidOffsetSeconds);
     const PemFile revocation_list("crl", superseded + issue_empty_crl(root));
     const ClientFiles client_files(client);
     REQUIRE(bundle.valid());

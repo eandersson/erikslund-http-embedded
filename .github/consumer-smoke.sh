@@ -316,7 +316,7 @@ smoke_install() {
 cmake_minimum_required(VERSION 3.25)
 project(erikslund_http_consumer LANGUAGES CXX)
 
-find_package(erikslund-http 0.1 CONFIG REQUIRED)
+find_package(erikslund-http 0.2 CONFIG REQUIRED)
 
 add_executable(my_service main.cpp)
 target_link_libraries(my_service PRIVATE erikslund::http)

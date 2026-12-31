@@ -23,7 +23,7 @@
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/status.hpp"
 #include "erikslund/http/text.hpp"
-#include "internal/conditional_request.hpp"
+#include "internal/compress.hpp"
 
 
 namespace erikslund::http {
@@ -38,7 +38,6 @@ constexpr std::string_view kBadRequestBody = "Bad Request\n";
 constexpr std::string_view kAcceptEncodingField = "Accept-Encoding";
 constexpr std::string_view kAllowField = "Allow";
 constexpr std::string_view kCacheControlField = "Cache-Control";
-constexpr std::string_view kIfNoneMatchField = "If-None-Match";
 constexpr std::string_view kVaryField = "Vary";
 
 constexpr Method kGetAndHead = Method::Get | Method::Head;
@@ -103,7 +102,7 @@ constexpr std::string_view kXhtmlMediaType = "application/xhtml+xml";
     return response;
 }
 
-[[nodiscard]] Response precompressed_asset_not_acceptable() {
+[[nodiscard]] Response asset_not_acceptable() {
     Response response =
         Response::text(std::string(kNotAcceptableBody), Status::NotAcceptable);
     response.header(std::string(kVaryField), std::string(kAcceptEncodingField));
@@ -196,20 +195,13 @@ void report_unknown_exception(DispatchFailureObserver observer,
 [[nodiscard]] Response asset_response(const Asset& asset, const Request& request,
                                       AssetCaching caching) {
     const bool is_precompressed = !asset.content_encoding.empty();
-    if (is_precompressed && request.header(kAcceptEncodingField).has_value() &&
-        !request.wants_gzip())
-        return precompressed_asset_not_acceptable();
-
-    const std::optional<std::string_view> if_none_match = request.header(kIfNoneMatchField);
-    if (!asset.etag.empty() && if_none_match.has_value() &&
-        internal::if_none_match_matches(*if_none_match, asset.etag)) {
-        Response not_modified = Response::empty(Status::NotModified);
-        not_modified.etag(std::string(asset.etag));
-        not_modified.header(std::string(kCacheControlField), asset_cache_control(asset, caching));
-        if (is_precompressed)
-            not_modified.header(std::string(kVaryField), std::string(kAcceptEncodingField));
-        return not_modified;
-    }
+    // The server still compresses some assets, which helps a client that refuses the plain bytes.
+    const bool is_sent_as_gzip =
+        request.wants_gzip() &&
+        internal::response_varies_on_accept_encoding(asset.content_type, asset.content_encoding,
+                                                     asset.bytes.size());
+    if (!is_sent_as_gzip && !request.accepts_encoding(asset.content_encoding))
+        return asset_not_acceptable();
 
     Response response = Response::borrowed(asset.bytes, asset.content_type);
     if (!asset.etag.empty())
@@ -311,23 +303,28 @@ Router& Router::route(Method methods, std::string_view pattern, Handler handler)
     if (!is_dynamic)
         compiled.segments.clear();
 
-    const auto reject_overlap = [&](Method existing_methods) {
-        if ((existing_methods & methods) == Method::None)
+    const auto reject_overlap = [&](const Route& existing) {
+        if ((existing.methods & methods) == Method::None)
             return;
         throw ServerError(std::format(
-            "route \"{}\" is already registered for at least one of these methods; the second "
-            "registration could never be reached",
-            pattern));
+            "route \"{}\" is already registered as \"{}\" for at least one of these methods; the "
+            "second registration could never be reached",
+            pattern, existing.pattern));
+    };
+    // A capture's name does not change which paths the pattern matches.
+    const auto same_segment = [](const Segment& left, const Segment& right) {
+        return left.is_parameter == right.is_parameter && left.literal == right.literal;
     };
     if (is_dynamic) {
         for (const uint32_t index : dynamic_routes_) {
             const Route& existing = routes_[static_cast<size_t>(index)];
-            if (existing.pattern == compiled.pattern)
-                reject_overlap(existing.methods);
+            if (existing.has_wildcard == compiled.has_wildcard &&
+                std::ranges::equal(existing.segments, compiled.segments, same_segment))
+                reject_overlap(existing);
         }
     } else if (exact_index_.contains(compiled.pattern)) {
         for (const uint32_t index : exact_index_.at(compiled.pattern))
-            reject_overlap(routes_[static_cast<size_t>(index)].methods);
+            reject_overlap(routes_[static_cast<size_t>(index)]);
     }
 
     const auto route_index = static_cast<uint32_t>(routes_.size());

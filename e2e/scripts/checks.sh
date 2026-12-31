@@ -33,6 +33,7 @@ readonly EXPECTED_METRIC_NAMES=(
     status_server_connections_rejected_total
     status_server_bytes_sent_total
     status_server_request_duration_seconds_sum
+    status_server_request_duration_seconds_count
     status_server_tls_handshakes_total
     status_server_tls_handshake_failures_total
     status_server_uptime_seconds

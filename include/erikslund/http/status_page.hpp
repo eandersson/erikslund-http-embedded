@@ -79,6 +79,9 @@ public:
         return std::forward<decltype(self)>(self);
     }
 
+    // Each "status" event on /events replaces every row, section headings included. Publish a JSON
+    // array of {"section": heading} and {"label": text, "value": text, "state": "ok"} entries, in
+    // page order; state is optional and may also be "warn" or "bad".
     auto&& live_updates(this auto&& self, bool enabled) {
         self.set_live_updates(enabled);
         return std::forward<decltype(self)>(self);

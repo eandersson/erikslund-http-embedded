@@ -259,17 +259,18 @@ TEST_CASE("a stream response declares the event stream type and forbids intermed
     CHECK(stream.headers().at("X-Accel-Buffering") == "no");
 }
 
-TEST_CASE("a head request is answered without opening a stream") {
+TEST_CASE("a head request gets the fields of a subscription without taking a place") {
     SseChannel channel(quiet_options());
     const Handler handler = channel.handler();
     const RequestFixture fixture = request_for("HEAD");
     const Response probe = handler(fixture.request);
-
-    CHECK_FALSE(probe.is_stream());
-    CHECK(probe.status() == Status::Ok);
-    REQUIRE(probe.headers().contains("Content-Type"));
-    CHECK(probe.headers().at("Content-Type") == "text/event-stream");
     CHECK(channel.subscriber_count() == 0);
+
+    const Response stream = subscribe(handler);
+    // Only a stream is sent without a Content-Length, which a HEAD must not make up.
+    CHECK(probe.is_stream());
+    CHECK(probe.status() == stream.status());
+    CHECK(probe.headers() == stream.headers());
 }
 
 TEST_CASE("subscriber_count reports the subscriptions the channel is actually feeding") {
@@ -282,6 +283,20 @@ TEST_CASE("subscriber_count reports the subscriptions the channel is actually fe
 
     const Response second = subscribe(handler);
     CHECK(channel.subscriber_count() == 2);
+}
+
+TEST_CASE("a stream response that is thrown away gives its subscriber place back") {
+    SseChannel channel(SseOptions{.max_subscribers = 1});
+    const Handler handler = channel.handler();
+    {
+        const Response discarded = subscribe(handler);
+        REQUIRE(discarded.is_stream());
+        REQUIRE(channel.subscriber_count() == 1);
+    }
+
+    CHECK(channel.subscriber_count() == 0);
+    CHECK_MESSAGE(subscribe(handler).is_stream(),
+                  "a response nobody sent still held the only subscriber place");
 }
 
 TEST_CASE("publishing to a channel with no subscribers is harmless") {

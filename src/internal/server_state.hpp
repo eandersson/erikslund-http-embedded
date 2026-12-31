@@ -41,12 +41,13 @@ struct SourceGrouping {
 
 using SourceCounts = std::map<SourceKey, unsigned>;
 
-// The owner moves its slot through the first four phases; any reactor may evict a displaceable one.
+// The owner moves its slot through the first five phases; any reactor may evict a displaceable one.
 // Released marks a slot whose connection is gone, so eviction can never pick it, even if its
 // removal fails.
 enum class SlotPhase : uint8_t {
     Waiting,  // Between requests: displaceable.
     Serving,  // Answering a request: protected.
+    Blocked,  // Writing to a peer that acknowledges slowly: yields only to a quieter source.
     Stalled,  // Writing or closing to a peer silent for first_byte_timeout: displaced first.
     Closing,  // Done, while its peer takes the rest of the send queue: displaced last.
     Evicted,
@@ -90,12 +91,16 @@ public:
     ConnectionAdmission(ConnectionAdmission&& other) noexcept;
     ConnectionAdmission& operator=(ConnectionAdmission&& other) noexcept;
 
-    // Also takes a Stalled slot back once its peer makes progress again.
+    // Also takes back a Stalled slot once its peer makes progress again, and a Blocked one once
+    // its response became an event stream.
     void mark_serving() noexcept;
 
     void mark_idle() noexcept;
 
-    // Applies to a Serving or Closing slot; the owner takes it back with mark_serving or
+    // Applies to a Serving slot, once its response no longer fits the send queue.
+    void mark_blocked() noexcept;
+
+    // Applies to a Serving, Blocked or Closing slot; the owner takes it back with mark_serving or
     // mark_closing once its peer acknowledges again.
     void mark_stalled() noexcept;
 
@@ -158,9 +163,19 @@ private:
     [[nodiscard]] unsigned capacity_for(const PeerAddress& peer) const noexcept;
     [[nodiscard]] AdmissionSlots::iterator choose_victim(
         bool newcomer_is_loopback, std::optional<SourceCounts::iterator> confined_to) noexcept;
+
+    // The busiest source's longest blocked write. That source must still hold more than the
+    // newcomer's afterwards, so two sources cannot keep taking the slot from each other.
+    [[nodiscard]] AdmissionSlots::iterator choose_blocked_write(
+        bool newcomer_is_loopback, unsigned held_by_newcomer) noexcept;
+
+    // False when the owner has moved the slot out of phase since it was chosen.
+    [[nodiscard]] bool evict(AdmissionSlots::iterator victim, SlotPhase phase) noexcept;
     [[nodiscard]] bool evict_one(
         bool newcomer_is_loopback,
         std::optional<SourceCounts::iterator> confined_to = std::nullopt) noexcept;
+    [[nodiscard]] bool evict_blocked_write(bool newcomer_is_loopback,
+                                           unsigned held_by_newcomer) noexcept;
     void give_back_counts(AdmissionSlots::iterator slot) noexcept;
     void release(AdmissionSlots::iterator slot, bool has_slot, size_t buffered_bytes) noexcept;
 

@@ -50,10 +50,15 @@ inline constexpr std::string_view kTokenSpecialCharacters = "!#$%&'*+-.^_`|~";
 inline constexpr std::string_view kHostName = "Host";
 inline constexpr std::string_view kContentLengthName = "Content-Length";
 inline constexpr std::string_view kTransferEncodingName = "Transfer-Encoding";
+inline constexpr std::string_view kExpectName = "Expect";
+inline constexpr std::string_view kContinueExpectation = "100-continue";
 inline constexpr std::string_view kConnectionName = "Connection";
 inline constexpr std::string_view kAcceptEncodingName = "Accept-Encoding";
 inline constexpr std::string_view kGzipCoding = "gzip";
 inline constexpr std::string_view kLegacyGzipCoding = "x-gzip";
+inline constexpr std::string_view kCompressCoding = "compress";
+inline constexpr std::string_view kLegacyCompressCoding = "x-compress";
+inline constexpr std::string_view kIdentityCoding = "identity";
 inline constexpr std::string_view kAnyCoding = "*";
 inline constexpr std::string_view kCloseOption = "close";
 inline constexpr std::string_view kKeepAliveOption = "keep-alive";
@@ -66,6 +71,8 @@ inline constexpr char kQueryMarker = '?';
 inline constexpr char kFragmentMarker = '#';
 inline constexpr char kFieldSeparator = ':';
 inline constexpr char kListSeparator = ',';
+inline constexpr char kQuote = '"';
+inline constexpr char kQuotedPairMarker = '\\';
 inline constexpr char kParameterSeparator = ';';
 inline constexpr char kQueryPairSeparator = '&';
 inline constexpr char kQueryValueSeparator = '=';
@@ -335,15 +342,20 @@ struct RequestLine {
     if (target.empty())
         return std::unexpected(ParseError::MalformedRequestLine);
 
-    const std::optional<Method> method = method_from_token(line.substr(0, method_end));
-    if (!method)
-        return std::unexpected(ParseError::UnknownMethod);
+    const std::string_view method_token = line.substr(0, method_end);
+    if (!std::ranges::all_of(method_token, is_token_character))
+        return std::unexpected(ParseError::MalformedRequestLine);
 
     const std::string_view version = line.substr(target_end + 1);
     if (!version_is_well_formed(version))
         return std::unexpected(ParseError::MalformedRequestLine);
     if (version != kHttpVersion11 && version != kHttpVersion10)
         return std::unexpected(ParseError::UnsupportedVersion);
+
+    // Last, so that a line without a valid version is malformed, whatever its first word is.
+    const std::optional<Method> method = method_from_token(method_token);
+    if (!method)
+        return std::unexpected(ParseError::UnknownMethod);
 
     return RequestLine{*method, target, version == kHttpVersion11};
 }
@@ -568,6 +580,42 @@ enum class DecimalError : uint8_t { NotANumber, OutOfRange };
     return keep_alive_requested;
 }
 
+// Where the first expectation ends. An expectation may carry a quoted-string, whose commas belong
+// to it and whose backslash escapes the next byte.
+[[nodiscard]] constexpr size_t end_of_first_expectation(std::string_view expectations) noexcept {
+    bool is_quoted = false;
+    for (size_t index = 0; index < expectations.size(); ++index) {
+        const char character = expectations[index];
+        if (is_quoted && character == kQuotedPairMarker)
+            ++index;
+        else if (character == kQuote)
+            is_quoted = !is_quoted;
+        else if (character == kListSeparator && !is_quoted)
+            return index;
+    }
+    return expectations.size();
+}
+
+[[nodiscard]] constexpr bool lists_continue(std::string_view expectations) noexcept {
+    while (!expectations.empty()) {
+        const size_t end = end_of_first_expectation(expectations);
+        const std::string_view expectation =
+            trim_optional_whitespace(expectations.substr(0, end));
+        if (equals_ignore_case(expectation, kContinueExpectation))
+            return true;
+        expectations.remove_prefix(std::min(end + 1, expectations.size()));
+    }
+    return false;
+}
+
+// RFC 9110: an HTTP/1.0 request that asks for an interim response must not get one.
+[[nodiscard]] bool resolve_expects_continue(std::span<const HeaderView> headers,
+                                            bool is_version_11) {
+    return is_version_11 && std::ranges::any_of(headers, [](const HeaderView& field) {
+        return equals_ignore_case(field.name, kExpectName) && lists_continue(field.value);
+    });
+}
+
 [[nodiscard]] constexpr bool weight_is_zero(std::string_view weight) noexcept {
     bool saw_digit = false;
     for (const char character : weight) {
@@ -596,8 +644,22 @@ enum class DecimalError : uint8_t { NotANumber, OutOfRange };
     return is_zero;
 }
 
-[[nodiscard]] bool resolve_wants_gzip(std::span<const HeaderView> headers) {
-    std::optional<bool> gzip_acceptable;
+// RFC 9110: x-gzip and x-compress are other names for the same codings.
+[[nodiscard]] constexpr bool is_same_coding(std::string_view coding,
+                                            std::string_view other) noexcept {
+    const auto without_legacy_name = [](std::string_view name) -> std::string_view {
+        if (equals_ignore_case(name, kLegacyGzipCoding))
+            return kGzipCoding;
+        return equals_ignore_case(name, kLegacyCompressCoding) ? kCompressCoding : name;
+    };
+    return equals_ignore_case(without_legacy_name(coding), without_legacy_name(other));
+}
+
+// What Accept-Encoding says about a coding: by its name, or else through "*". Null when it says
+// nothing.
+[[nodiscard]] std::optional<bool> stated_acceptance(std::span<const HeaderView> headers,
+                                                    std::string_view wanted) {
+    std::optional<bool> named_acceptable;
     std::optional<bool> wildcard_acceptable;
     for (const HeaderView& field : headers) {
         if (!equals_ignore_case(field.name, kAcceptEncodingName))
@@ -608,14 +670,13 @@ enum class DecimalError : uint8_t { NotANumber, OutOfRange };
                 parameters == std::string_view::npos ? member : member.substr(0, parameters));
             const bool acceptable = parameters == std::string_view::npos ||
                                     !quality_is_zero(member.substr(parameters + 1));
-            if (equals_ignore_case(coding, kGzipCoding) ||
-                equals_ignore_case(coding, kLegacyGzipCoding))
-                gzip_acceptable = acceptable;
+            if (is_same_coding(coding, wanted))
+                named_acceptable = acceptable;
             else if (coding == kAnyCoding)
                 wildcard_acceptable = acceptable;
         });
     }
-    return gzip_acceptable.value_or(wildcard_acceptable.value_or(false));
+    return named_acceptable.has_value() ? named_acceptable : wildcard_acceptable;
 }
 
 } // namespace
@@ -673,6 +734,21 @@ std::optional<std::string_view> Request::query_param(std::string_view name) cons
         if (parameter.name == name)
             return parameter.value;
     return std::nullopt;
+}
+
+bool Request::accepts_encoding(std::string_view content_encoding) const {
+    if (!header(kAcceptEncodingName).has_value())
+        return true;
+    if (content_encoding.empty())
+        return stated_acceptance(headers_, kIdentityCoding).value_or(true);
+
+    // A body encoded more than once needs every one of its codings accepted.
+    bool is_accepted = true;
+    for_each_list_member(content_encoding, kListSeparator, [&](std::string_view coding) {
+        const bool is_identity = equals_ignore_case(coding, kIdentityCoding);
+        is_accepted = is_accepted && stated_acceptance(headers_, coding).value_or(is_identity);
+    });
+    return is_accepted;
 }
 
 std::optional<std::string_view> Request::header(std::string_view name) const {
@@ -769,6 +845,21 @@ std::expected<ParsedRequest, ParseError> internal::RequestParser::parse(
     return parsed;
 }
 
+Method internal::RequestParser::leading_method(std::string_view bytes) noexcept {
+    if (bytes.starts_with(kCrlf))
+        bytes.remove_prefix(kCrlf.size());
+    const size_t method_end = bytes.find(kSpace);
+    if (method_end == std::string_view::npos)
+        return Method::None;
+    return method_from_token(bytes.substr(0, method_end)).value_or(Method::None);
+}
+
+Request internal::RequestParser::refused_request(Method method) {
+    Request request;
+    request.method_ = method;
+    return request;
+}
+
 std::expected<void, ParseError> internal::RequestParser::parse_head(
     std::string_view bytes, const RequestLimits& limits) {
     // RFC 9112 permits one leading empty line, not an unbounded stream of them.
@@ -852,9 +943,10 @@ std::expected<void, ParseError> internal::RequestParser::parse_head(
     request.query_ = target->query;
     request.authority_ = *authority;
     request.keep_alive_ = resolve_keep_alive(request.headers_, line->is_version_11);
-    request.wants_gzip_ = resolve_wants_gzip(request.headers_);
+    request.wants_gzip_ = stated_acceptance(request.headers_, kGzipCoding).value_or(false);
     request.received_at_ = std::chrono::steady_clock::now();
 
+    expects_continue_ = resolve_expects_continue(request.headers_, line->is_version_11);
     request_ = std::move(request);
     body_offset_ = prologue_bytes + header_block_bytes;
     body_bytes_ = *content_length;
@@ -919,6 +1011,7 @@ void internal::RequestParser::reset() noexcept {
     request_line_search_from_ = 0;
     terminator_search_from_ = 0;
     head_complete_ = false;
+    expects_continue_ = false;
 }
 
 std::expected<ParsedRequest, ParseError> parse_request(std::string_view bytes,

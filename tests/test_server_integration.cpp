@@ -57,8 +57,8 @@ constexpr std::string_view kConditionalVary = "Accept-Language";
 constexpr std::string_view kHandlerFieldValue = "kept";
 
 constexpr std::string_view kExpectedContentSecurityPolicy =
-    "default-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; "
-    "form-action 'none'; object-src 'none'";
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'none'; object-src 'none'";
 
 constexpr int kOkStatus = 200;
 constexpr int kNotModifiedStatus = 304;

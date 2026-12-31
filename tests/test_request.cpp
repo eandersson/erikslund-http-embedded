@@ -135,6 +135,51 @@ constexpr EncodingCase kEncodingCases[] = {
     {"a named gzip outranks a permissive wildcard", "Accept-Encoding: gzip;q=0, *\r\n", false},
 };
 
+struct AcceptanceCase {
+    std::string_view fields;
+    std::string_view content_encoding;
+    bool expected;
+};
+
+constexpr AcceptanceCase kAcceptanceCases[] = {
+    // Without the field every encoding is fine. With it, only the uncompressed body needs no entry.
+    {"", "br", true},
+    {"", "", true},
+    {"Accept-Encoding:\r\n", "", true},
+    {"Accept-Encoding:\r\n", "gzip", false},
+    {"Accept-Encoding: gzip\r\n", "", true},
+    {"Accept-Encoding: gzip\r\n", "br", false},
+    {"Accept-Encoding: br\r\n", "br", true},
+    {"Accept-Encoding: br\r\n", "gzip", false},
+    {"Accept-Encoding: BR\r\n", "br", true},
+    {"Accept-Encoding: gzip, br;q=0\r\n", "br", false},
+    {"Accept-Encoding: gzip, br;q=0.001\r\n", "br", true},
+    {"Accept-Encoding: gzip\r\nAccept-Encoding: br\r\n", "br", true},
+    {"Accept-Encoding: x-br\r\n", "br", false},
+
+    // "*" speaks for every coding the field does not name, the uncompressed body included.
+    {"Accept-Encoding: *\r\n", "br", true},
+    {"Accept-Encoding: *, br;q=0\r\n", "br", false},
+    {"Accept-Encoding: br, *;q=0\r\n", "br", true},
+    {"Accept-Encoding: gzip, *;q=0\r\n", "br", false},
+    {"Accept-Encoding: gzip, *;q=0\r\n", "", false},
+    {"Accept-Encoding: identity;q=0.5, *;q=0\r\n", "", true},
+    {"Accept-Encoding: identity;q=0, *\r\n", "", false},
+    {"Accept-Encoding: gzip, identity;q=0\r\n", "", false},
+    {"Accept-Encoding: gzip, IDENTITY; Q=0.000\r\n", "", false},
+    {"Accept-Encoding: gzip, identity;q=0\r\n", "identity", false},
+    {"Accept-Encoding: gzip\r\n", "identity", true},
+
+    {"Accept-Encoding: x-gzip\r\n", "gzip", true},
+    {"Accept-Encoding: gzip;q=0, *\r\n", "x-gzip", false},
+    {"Accept-Encoding: compress\r\n", "x-compress", true},
+    {"Accept-Encoding: x-compress\r\n", "gzip", false},
+
+    {"Accept-Encoding: gzip, br\r\n", "br, gzip", true},
+    {"Accept-Encoding: gzip\r\n", "br, gzip", false},
+    {"Accept-Encoding: gzip\r\n", "gzip, br", false},
+};
+
 } // namespace
 
 TEST_CASE("parses_a_well_formed_get_request_into_its_method_target_and_path") {
@@ -588,6 +633,17 @@ TEST_CASE("reads_accept_encoding_before_it_offers_gzip") {
     }
 }
 
+TEST_CASE("accepts_a_content_encoding_only_where_accept_encoding_allows_that_one") {
+    for (const AcceptanceCase& scenario : kAcceptanceCases) {
+        CAPTURE(scenario.fields);
+        CAPTURE(scenario.content_encoding);
+        const std::string request = get_request("HTTP/1.1", scenario.fields);
+        const auto result = parse_with_default_limits(request);
+        REQUIRE_MESSAGE(result.has_value(), "unexpected ", outcome_name(result));
+        CHECK(result->request.accepts_encoding(scenario.content_encoding) == scenario.expected);
+    }
+}
+
 TEST_CASE("stamps_a_steady_clock_instant_the_caller_can_measure_a_deadline_from") {
     const std::chrono::steady_clock::time_point before = std::chrono::steady_clock::now();
     const auto result = parse_with_default_limits(kMinimalGet);
@@ -739,9 +795,9 @@ TEST_CASE("maps_every_terminal_parse_error_to_the_status_the_connection_answers_
     CHECK(status_for(ParseError::TargetTooLong) == Status::UriTooLong);
     CHECK(status_for(ParseError::BodyTooLarge) == Status::ContentTooLarge);
     CHECK(status_for(ParseError::UnsupportedTransferEncoding) == Status::NotImplemented);
-    CHECK(status_for(ParseError::UnsupportedVersion) == Status::MisdirectedRequest);
+    CHECK(status_for(ParseError::UnsupportedVersion) == Status::HttpVersionNotSupported);
     CHECK(status_for(ParseError::MalformedRequestLine) == Status::BadRequest);
-    CHECK(status_for(ParseError::UnknownMethod) == Status::BadRequest);
+    CHECK(status_for(ParseError::UnknownMethod) == Status::NotImplemented);
     CHECK(status_for(ParseError::MalformedHeader) == Status::BadRequest);
     CHECK(status_for(ParseError::BadPercentEncoding) == Status::BadRequest);
     CHECK(status_for(ParseError::NeedsMoreData) == Status::BadRequest);

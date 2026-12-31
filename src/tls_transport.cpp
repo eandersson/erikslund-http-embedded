@@ -159,10 +159,18 @@ void record_write_outcome(StalledWrite& pending, const TransportResult& outcome,
             ERR_clear_error();
             return TransportResult::closed();
         }
+        // An ordinary disconnect, which would otherwise use up the log budget for real failures.
+        if (call_errno == ECONNRESET || call_errno == EPIPE) {
+            ERR_clear_error();
+            return TransportResult::error();
+        }
         // Retryable BIO conditions arrive as WANT_READ or WANT_WRITE, not SYSCALL.
         log_openssl_failure(logger, operation, std::generic_category().message(call_errno));
         return TransportResult::error();
     case SSL_ERROR_SSL:
+        // OpenSSL 4 answers every call after a fatal failure this way, with nothing left to report.
+        if (ERR_peek_error() == 0)
+            return TransportResult::error();
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
         // Treat unexpected EOF as disconnect here without weakening handshake validation globally.
         if (ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {

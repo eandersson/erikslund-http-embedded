@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "erikslund/http/cidr.hpp"
 #include "erikslund/http/peer_address.hpp"
@@ -80,7 +81,8 @@ public:
     [[nodiscard]] const PeerAddress& peer() const noexcept { return peer_; }
 
     // Orderly close: a TCP connection lingers in Closing until its peer has acknowledged the send
-    // queue, or write_timeout resets it. Its slot stays held, and displaceable, meanwhile.
+    // queue, or write_timeout resets it. After a refused request it also reads on until the client
+    // stops sending. Its slot stays held, and displaceable, meanwhile.
     void begin_close() noexcept;
 
     // Abortive close for timeouts and displacement: bytes a TCP peer has not acknowledged are reset
@@ -107,6 +109,9 @@ private:
     [[nodiscard]] EpollInterest drive_read_headers();
     [[nodiscard]] EpollInterest drive_read_body();
     [[nodiscard]] EpollInterest drive_write();
+
+    // Empty once "100 Continue" is fully sent, or was never due.
+    [[nodiscard]] std::optional<EpollInterest> drive_interim_response();
     [[nodiscard]] EpollInterest drive_stream();
     [[nodiscard]] EpollInterest drive_close();
 
@@ -180,6 +185,9 @@ private:
     std::inplace_vector<iovec, kMaxWriteVectors> write_vectors_;
     size_t write_offset_ = 0;
 
+    // Views static storage, so a blocked TLS write is retried from the same address.
+    std::string_view interim_response_;
+
     // Possession begins before attachment so every exit path can release the source.
     std::shared_ptr<StreamSource> stream_;
     std::shared_ptr<StreamNotifier> notifier_;
@@ -199,6 +207,10 @@ private:
     std::chrono::steady_clock::time_point write_progress_at_{};
     size_t send_queue_at_last_block_ = 0;
 
+    // Input read and discarded while Closing, and when the last of it arrived.
+    size_t close_drained_bytes_ = 0;
+    std::chrono::steady_clock::time_point close_input_at_{};
+
     unsigned requests_served_ = 0;
     ConnectionState state_ = ConnectionState::Handshaking;
 
@@ -207,6 +219,9 @@ private:
     bool close_after_response_ = false;
     bool write_stalled_ = false;
     bool peer_finished_sending_ = false;
+
+    // Set once a request was refused, perhaps before all of it was read.
+    bool refused_request_ = false;
 
     // Set once the send queue was seen empty at close, so the destructor need not reset it.
     bool closed_with_empty_queue_ = false;

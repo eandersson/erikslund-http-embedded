@@ -35,8 +35,11 @@ listeners:
       # Open connections end after their current response on reload, or on chain or CRL expiry.
       client_ca_file: ""
 
-      # PEM CRLs; requires client_ca_file and a current CRL for every CA in the chain.
-      # Reload before expiry: a stale CRL ends authenticated connections and refuses new ones.
+      # PEM CRLs; requires client_ca_file and a current CRL for every CA in the chain. A CA's newer
+      # CRL replaces its older one of the same scope; remove that before it lapses, or the file is
+      # refused.
+      # Reload before expiry: a stale CRL ends the connections checked against it, and refuses new
+      # ones that no other CRL covers.
       client_crl_file: ""
 
       # Requires client_ca_file and rejects clients without a valid certificate.
@@ -85,13 +88,15 @@ limits:
 
 # Shared by all reactors. At capacity, displaces a peer silent for first_byte_timeout_ms first,
 # then the busiest source's oldest idle connection, and last a close its peer is still taking.
+# When none is left, a newcomer from a quieter source takes the busiest source's longest write.
 # Reserves up to four slots (at most 1/4) for loopback and Unix peers.
-# Response memory: about this x (largest response + kernel send queue up to tcp_wmem max).
+#
+# Memory: about this x (largest response + kernel send queue up to tcp_wmem max + 256 KiB unread).
 # /metrics counts once per cache window that still has a scrape held.
 max_connections: 512
 
 # At its TCP source limit, a peer displaces only its own source's connections, silent peers first
-# and a close still being taken last. A write its peer keeps acknowledging is never displaced.
+# and a close still being taken last, but never its own write that its peer keeps acknowledging.
 max_connections_per_source: 64
 
 source_ipv4_prefix_bits: 32
@@ -127,7 +132,8 @@ keep_alive_idle_ms: 15000
 # TCP_USER_TIMEOUT is the longer of this and write_timeout_ms.
 stream_idle_timeout_ms: 60000
 
-# End-to-end wall-clock budget for one request.
+# End-to-end wall-clock budget for one request. An upload moves at most about 128 KiB per network
+# round trip, so a larger max_body_bytes may need a longer budget here and in body_timeout_ms.
 request_deadline_ms: 3000
 
 # listen(2) backlog; minimum 1.

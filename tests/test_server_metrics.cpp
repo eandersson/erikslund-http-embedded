@@ -257,8 +257,6 @@ TEST_CASE("each response is counted once under its status class with its bytes a
         REQUIRE(response->status_code == probe.status);
         bytes_received += response->raw_head.size() + response->body.size();
     }
-    const std::chrono::duration<double> exchange_time =
-        std::chrono::steady_clock::now() - exchange_began;
 
     const Counter& timed =
         registry.counter(kDurationCountMetricName, std::string(kRegisteredHelpText));
@@ -266,6 +264,9 @@ TEST_CASE("each response is counted once under its status class with its bytes a
         wait_until([&timed] { return timed.value() == kOneRequestPerStatusClass.size(); }),
         std::format("{} of {} responses were timed", timed.value(),
                     kOneRequestPerStatusClass.size()));
+    // The server reads its clock after sending, which can be after the client has the last byte.
+    const std::chrono::duration<double> exchange_time =
+        std::chrono::steady_clock::now() - exchange_began;
 
     for (const StatusClassProbe& probe : kOneRequestPerStatusClass) {
         CAPTURE(probe.status_class);
@@ -282,6 +283,11 @@ TEST_CASE("each response is counted once under its status class with its bytes a
     CHECK_MESSAGE(bytes_sent.value() == bytes_received,
                   std::format("the server counted {} bytes sent and the client received {}",
                               bytes_sent.value(), bytes_received));
+
+    // Queries divide the sum by the count, so the exported names have to pair up. The lookup above
+    // finds the same series.
+    CHECK(registry.prometheus().contains(std::format("\n{}_{} {}\n", kServedPrefix,
+                                                     kDurationCountMetricName, timed.value())));
 
     const Gauge& service_seconds =
         registry.gauge(kDurationSumMetricName, std::string(kRegisteredHelpText));

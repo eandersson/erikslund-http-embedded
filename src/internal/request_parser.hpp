@@ -4,7 +4,9 @@
 #include <expected>
 #include <inplace_vector>
 #include <string_view>
+#include <utility>
 
+#include "erikslund/http/method.hpp"
 #include "erikslund/http/request.hpp"
 
 namespace erikslund::http::internal {
@@ -24,7 +26,18 @@ public:
         return body_received < body_bytes_ ? body_bytes_ - body_received : 0;
     }
 
+    // True once, for a request that asked for "100 Continue" and has sent none of its body yet.
+    [[nodiscard]] bool take_expected_continue(size_t buffered) noexcept {
+        return std::exchange(expects_continue_, false) && buffered <= body_offset_;
+    }
+
     void reset() noexcept;
+
+    // The method these bytes begin with, however malformed the rest is. None when it is unknown.
+    [[nodiscard]] static Method leading_method(std::string_view bytes) noexcept;
+
+    // Stands in for a request that was refused, so that the refusal of a HEAD carries no body.
+    [[nodiscard]] static Request refused_request(Method method);
 
 private:
     struct BufferViewOffset {
@@ -57,6 +70,7 @@ private:
     size_t terminator_search_from_ = 0;
 
     bool head_complete_ = false;
+    bool expects_continue_ = false;
 };
 
 } // namespace erikslund::http::internal

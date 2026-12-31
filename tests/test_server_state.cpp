@@ -300,6 +300,105 @@ TEST_CASE("a table full of connections being served refuses the newcomer") {
     CHECK(listener.notifications() == 0);
 }
 
+TEST_CASE("a slow write gives way to a newcomer from a quieter source when the table is full") {
+    RecordingEvictionListener listener;
+    ServerState state(kThreeConnections, kThreeConnections, {});
+    auto fast_write = state.admit(peer(1), &listener);
+    auto older_slow_write = state.admit(peer(1), &listener);
+    auto newer_slow_write = state.admit(peer(1), &listener);
+    REQUIRE(fast_write.has_value());
+    REQUIRE(older_slow_write.has_value());
+    REQUIRE(newer_slow_write.has_value());
+    fast_write->mark_serving();
+    for (auto* const slow : {&older_slow_write, &newer_slow_write}) {
+        (*slow)->mark_serving();
+        (*slow)->mark_blocked();
+    }
+
+    const auto newcomer = state.admit(peer(2), &listener);
+
+    REQUIRE_MESSAGE(newcomer.has_value(), "one source's slow writes held the whole table");
+    CHECK(older_slow_write->evicted());
+    CHECK_FALSE(newer_slow_write->evicted());
+    CHECK_FALSE(fast_write->evicted());
+    CHECK(listener.notifications() == 1);
+}
+
+TEST_CASE("a slow write keeps its slot when the newcomer's source is no quieter") {
+    RecordingEvictionListener listener;
+    ServerState state(kTinyTable, kTinyTable, {});
+    auto first = state.admit(peer(1), &listener);
+    auto second = state.admit(peer(2), &listener);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    for (auto* const slow : {&first, &second}) {
+        (*slow)->mark_serving();
+        (*slow)->mark_blocked();
+    }
+
+    const auto newcomer = state.admit(peer(3), &listener);
+
+    REQUIRE_FALSE(newcomer.has_value());
+    CHECK(newcomer.error() == AdmissionRejection::GlobalLimit);
+    CHECK(listener.notifications() == 0);
+}
+
+TEST_CASE("a slow write is never displaced by another connection from its own source") {
+    RecordingEvictionListener listener;
+    ServerState state(kEightConnections, kTinyTable, {});
+    auto first = state.admit(peer(1), &listener);
+    auto second = state.admit(peer(1), &listener);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    for (auto* const slow : {&first, &second}) {
+        (*slow)->mark_serving();
+        (*slow)->mark_blocked();
+    }
+
+    const auto newcomer = state.admit(peer(1), &listener);
+
+    REQUIRE_FALSE(newcomer.has_value());
+    CHECK(newcomer.error() == AdmissionRejection::SourceLimit);
+    CHECK(listener.notifications() == 0);
+}
+
+TEST_CASE("a connection taken back into service after a slow write is protected again") {
+    RecordingEvictionListener listener;
+    ServerState state(kTinyTable, kTinyTable, {});
+    auto stream = state.admit(peer(1), &listener);
+    auto serving = state.admit(peer(1), &listener);
+    REQUIRE(stream.has_value());
+    REQUIRE(serving.has_value());
+    serving->mark_serving();
+    stream->mark_serving();
+    stream->mark_blocked();
+    stream->mark_serving();
+
+    const auto newcomer = state.admit(peer(2), &listener);
+
+    CHECK_FALSE(newcomer.has_value());
+    CHECK_FALSE(stream->evicted());
+}
+
+TEST_CASE("a slow write that finished competes only as an idle connection") {
+    RecordingEvictionListener listener;
+    ServerState state(kTinyTable, kTinyTable, {});
+    auto finished = state.admit(peer(1), &listener);
+    auto serving = state.admit(peer(1), &listener);
+    REQUIRE(finished.has_value());
+    REQUIRE(serving.has_value());
+    serving->mark_serving();
+    finished->mark_serving();
+    finished->mark_blocked();
+    finished->mark_idle();
+
+    const auto newcomer = state.admit(peer(1), &listener);
+
+    CHECK_MESSAGE(newcomer.has_value(), "an idle connection yields to any newcomer");
+    CHECK(finished->evicted());
+    CHECK_FALSE(serving->evicted());
+}
+
 TEST_CASE("a connection back in keep-alive competes again but waits behind older ones") {
     RecordingEvictionListener listener;
     ServerState state(kTinyTable, kTinyTable, {});

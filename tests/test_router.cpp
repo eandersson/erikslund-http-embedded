@@ -19,6 +19,7 @@
 #include "erikslund/http/server.hpp"
 #include "erikslund/http/status.hpp"
 #include "erikslund/http/text.hpp"
+#include "internal/response_encoder.hpp"
 
 using namespace erikslund::http;
 
@@ -145,6 +146,16 @@ constexpr std::array<std::string_view, 5> kFingerprintedDocumentPaths{
     return router.dispatch(request);
 }
 
+// What the server sends for a request that quotes `etag`: it applies the condition after dispatch.
+[[nodiscard]] Response revalidate(const Router& router, std::string_view target,
+                                  std::string_view etag) {
+    const std::string wire = wire_request_with_field("GET", target, kIfNoneMatchField, etag);
+    Request request = parse_or_fail(wire);
+    Response response = router.dispatch(request);
+    internal::apply_conditional_request(request, response);
+    return response;
+}
+
 [[nodiscard]] Handler constant_handler(std::string body) {
     return [answer = std::move(body)](const Request&) { return Response::text(answer); };
 }
@@ -268,6 +279,24 @@ TEST_CASE("rejects_a_duplicate_parameter_pattern_whose_method_mask_overlaps") {
     Router router;
     router.get("/stats/{name}", constant_handler(std::string(kNamedStatBody)));
     CHECK_THROWS_AS(router.get("/stats/{name}", unreachable_handler()), ServerError);
+}
+
+TEST_CASE("rejects_a_pattern_that_only_renames_the_captures_of_an_earlier_one") {
+    Router router;
+    router.get("/stats/{name}", constant_handler(std::string(kNamedStatBody)));
+    router.get("/files/{owner}/*", constant_handler(std::string(kNamedStatBody)));
+
+    CHECK_THROWS_AS(router.get("/stats/{id}", unreachable_handler()), ServerError);
+    CHECK_THROWS_AS(router.get("/files/{user}/*", unreachable_handler()), ServerError);
+}
+
+TEST_CASE("accepts_captures_with_other_names_where_the_paths_or_methods_differ") {
+    Router router;
+    router.get("/stats/{name}", constant_handler(std::string(kReadBody)));
+
+    CHECK_NOTHROW(router.post("/stats/{id}", constant_handler(std::string(kWriteBody))));
+    CHECK_NOTHROW(router.get("/stats/{id}/detail", constant_handler(std::string(kReadBody))));
+    CHECK_NOTHROW(router.get("/stats/{id}/*", constant_handler(std::string(kReadBody))));
 }
 
 TEST_CASE("accepts_a_second_registration_of_a_pattern_whose_method_mask_is_disjoint") {
@@ -621,8 +650,7 @@ TEST_CASE("a_mounted_asset_answers_304_when_if_none_match_names_its_etag") {
     Router router;
     router.mount("/assets", AssetBundle(kAbsoluteAssets));
 
-    const Response response = dispatch_wire_with_field(router, "GET", "/assets/app.css",
-                                                       kIfNoneMatchField, kStyleEtag.view());
+    const Response response = revalidate(router, "/assets/app.css", kStyleEtag.view());
     CHECK(response.status() == Status::NotModified);
     CHECK(response.body().empty());
     CHECK(header_value(response, kEtagField) == kStyleEtag.view());
@@ -633,8 +661,7 @@ TEST_CASE("a_mounted_asset_answers_the_full_body_when_if_none_match_names_someth
     Router router;
     router.mount("/assets", AssetBundle(kAbsoluteAssets));
 
-    const Response response = dispatch_wire_with_field(router, "GET", "/assets/app.css",
-                                                       kIfNoneMatchField, kScriptEtag.view());
+    const Response response = revalidate(router, "/assets/app.css", kScriptEtag.view());
     CHECK(response.status() == Status::Ok);
     CHECK(response.body() == kStyleBytes);
 }
@@ -662,6 +689,48 @@ TEST_CASE("a_mounted_precompressed_asset_answers_406_when_gzip_has_zero_weight")
     CHECK(header_value(response, kVaryField) == kAcceptEncodingField);
 }
 
+TEST_CASE("a_mounted_asset_is_judged_by_its_own_encoding") {
+    struct Negotiation {
+        std::string_view content_encoding;
+        std::string_view accept_encoding;
+        Status expected;
+    };
+    constexpr std::string_view kBrotliCoding = "br";
+    constexpr std::array<Negotiation, 10> kNegotiations{{
+        {kBrotliCoding, "br", Status::Ok},
+        {kBrotliCoding, "gzip, br;q=0.1", Status::Ok},
+        {kBrotliCoding, "gzip, br;q=0", Status::NotAcceptable},
+        {kBrotliCoding, "gzip", Status::NotAcceptable},
+        {kGzipCoding, "br", Status::NotAcceptable},
+        // Too small for the server to compress, so its plain bytes are all there is.
+        {{}, "gzip, identity;q=0", Status::NotAcceptable},
+        {{}, "gzip, *;q=0", Status::NotAcceptable},
+        {{}, "br, identity;q=0", Status::NotAcceptable},
+        {{}, "gzip, br, *;q=0.1", Status::Ok},
+        {{}, "gzip", Status::Ok},
+    }};
+    for (const Negotiation& negotiation : kNegotiations) {
+        CAPTURE(negotiation.content_encoding);
+        CAPTURE(negotiation.accept_encoding);
+        const std::array<Asset, 1> assets{make_asset("/app.css", kCssContentType, kStyleBytes,
+                                                     kStyleEtag, negotiation.content_encoding)};
+        Router router;
+        router.mount("/assets", AssetBundle(assets));
+
+        const Response response =
+            dispatch_wire_with_field(router, "GET", "/assets/app.css", kAcceptEncodingField,
+                                     negotiation.accept_encoding);
+        CHECK(response.status() == negotiation.expected);
+        const bool is_served = negotiation.expected == Status::Ok;
+        CHECK((response.body() == kStyleBytes) == is_served);
+        CHECK(header_value(response, kContentEncodingField) ==
+              (is_served ? negotiation.content_encoding : std::string_view{}));
+        // Only the 406 of a plain asset depends on the field, and no cache stores that one.
+        if (!is_served || !negotiation.content_encoding.empty())
+            CHECK(header_value(response, kVaryField) == kAcceptEncodingField);
+    }
+}
+
 TEST_CASE("a_mounted_precompressed_asset_answers_406_to_an_identity_only_request") {
     Router router;
     router.mount("/assets", AssetBundle(kCompressedAssets));
@@ -676,9 +745,7 @@ TEST_CASE("a_mounted_precompressed_asset_keeps_accept_encoding_in_its_304") {
     Router router;
     router.mount("/assets", AssetBundle(kCompressedAssets));
 
-    const Response response = dispatch_wire_with_field(router, "GET", "/assets/app.css",
-                                                       kIfNoneMatchField,
-                                                       kCompressedStyleEtag.view());
+    const Response response = revalidate(router, "/assets/app.css", kCompressedStyleEtag.view());
     CHECK(response.status() == Status::NotModified);
     CHECK(response.body().empty());
     CHECK(header_value(response, kEtagField) == kCompressedStyleEtag.view());
@@ -696,8 +763,7 @@ TEST_CASE("a_default_mount_makes_an_html_document_revalidate_on_the_200_and_the_
     CHECK(header_value(full, kEtagField) == kDocumentEtag.view());
     CHECK(header_value(full, kCacheControlField) == kRevalidateCacheControl);
 
-    const Response not_modified = dispatch_wire_with_field(router, "GET", kDocumentPath,
-                                                           kIfNoneMatchField, kDocumentEtag.view());
+    const Response not_modified = revalidate(router, kDocumentPath, kDocumentEtag.view());
     CHECK(not_modified.status() == Status::NotModified);
     CHECK(header_value(not_modified, kCacheControlField) == kRevalidateCacheControl);
 }
@@ -710,8 +776,7 @@ TEST_CASE("a_fingerprinted_mount_marks_its_assets_immutable_on_the_200_and_the_3
     CHECK(full.status() == Status::Ok);
     CHECK(header_value(full, kCacheControlField) == kImmutableCacheControl);
 
-    const Response not_modified = dispatch_wire_with_field(router, "GET", "/assets/app.css",
-                                                           kIfNoneMatchField, kStyleEtag.view());
+    const Response not_modified = revalidate(router, "/assets/app.css", kStyleEtag.view());
     CHECK(not_modified.status() == Status::NotModified);
     CHECK(header_value(not_modified, kEtagField) == kStyleEtag.view());
     CHECK(header_value(not_modified, kCacheControlField) == kImmutableCacheControl);
@@ -728,8 +793,7 @@ TEST_CASE("a_fingerprinted_mount_never_marks_an_html_document_immutable") {
         CHECK(full.status() == Status::Ok);
         CHECK(header_value(full, kCacheControlField) == kRevalidateCacheControl);
 
-        const Response not_modified =
-            dispatch_wire_with_field(router, "GET", path, kIfNoneMatchField, kDocumentEtag.view());
+        const Response not_modified = revalidate(router, path, kDocumentEtag.view());
         CHECK(not_modified.status() == Status::NotModified);
         CHECK(header_value(not_modified, kCacheControlField) == kRevalidateCacheControl);
     }

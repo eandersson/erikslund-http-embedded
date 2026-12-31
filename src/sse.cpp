@@ -343,6 +343,23 @@ private:
     std::jthread thread_;
 };
 
+// Gives a HEAD the header fields of a subscription without taking a place in the channel.
+class HeadProbe final : public StreamSource {
+public:
+    [[nodiscard]] std::string_view content_type() const noexcept override {
+        return kEventStreamContentType;
+    }
+    [[nodiscard]] Pull pull(std::string&) override { return Pull::Finished; }
+    void on_attached(std::shared_ptr<StreamNotifier>) override {}
+    void on_detached() noexcept override {}
+};
+
+[[nodiscard]] Response event_stream_response(std::shared_ptr<StreamSource> stream) {
+    Response response = Response::stream(std::move(stream));
+    response.header("X-Accel-Buffering", "no");
+    return response;
+}
+
 } // namespace
 
 class SseChannel::State {
@@ -350,14 +367,15 @@ public:
     explicit State(const SseOptions& options) : options_(options) {}
 
     [[nodiscard]] Response subscribe(const Request& request) {
-        if (request.method() == Method::Head) {
-            Response probe = Response::empty(Status::Ok);
-            probe.header("Content-Type", std::string(kEventStreamContentType));
-            return probe;
-        }
+        if (request.method() == Method::Head)
+            return event_stream_response(std::make_shared<HeadProbe>());
 
         auto subscriber =
             std::make_shared<SseSubscriber>(options_, subscriber_source(request.peer()));
+        // A handler may drop this response, so its last copy, not only a connection, detaches the
+        // subscriber and gives its place back.
+        std::shared_ptr<StreamSource> stream(
+            subscriber.get(), [subscriber](StreamSource*) noexcept { subscriber->on_detached(); });
         {
             std::lock_guard lock(mutex_);
             if (!accepting_)
@@ -373,9 +391,7 @@ public:
         }
         HeartbeatPump::instance().add(subscriber);
 
-        Response response = Response::stream(std::move(subscriber));
-        response.header("X-Accel-Buffering", "no");
-        return response;
+        return event_stream_response(std::move(stream));
     }
 
     void publish(std::string_view event, std::string_view data) {
